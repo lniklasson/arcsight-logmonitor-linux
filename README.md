@@ -73,7 +73,9 @@ Run `python3 logmonitor.py -h` for the full help text.
 
 ## Configuration
 
-`-UpdateConfig` writes `logmonitor.properties` in the same directory as the script. Settings you will usually want to look at:
+`-UpdateConfig` writes `logmonitor.properties` in the same directory as the script. A complete example with all settings and two connectors is available in [`logmonitor.properties.example`](logmonitor.properties.example). You can copy it to `logmonitor.properties` as a starting point and then run `-UpdateConfig`, which adds your own connectors and keeps your values.
+
+Settings you will usually want to look at:
 
 | Setting | Default | Description |
 |---------|---------|-------------|

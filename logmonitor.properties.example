@@ -1,0 +1,216 @@
+# ==============================================================================
+# logmonitor.properties - EXAMPLE
+#
+# Example configuration for logmonitor.py, generated with -UpdateConfig on a
+# host with two SmartConnectors (syslog_connector and windows_connector).
+#
+# Usage:
+#   cp logmonitor.properties.example logmonitor.properties   (same directory as logmonitor.py)
+#   python3 logmonitor.py -UpdateConfig    # adds your own connectors, keeps your values
+#   python3 logmonitor.py -CheckConfig     # shows which values differ from the defaults
+#
+# Typical settings to change:
+#   SyslogEnabled / SyslogServer / SyslogPort   CEF over TCP Syslog destination
+#   CefDeviceVendor                            CEF Device Vendor field
+#   MonitoredUsers                             e.g. MonitoredUsers=svc_arcsight,admin1
+#   <connector>.min_eps / <connector>.max_eps  EPS limits per connector (-1 = no max)
+#   <connector>.<check>.enabled                disable single checks per connector
+#
+# Boolean values: true/false. Lines starting with # are ignored.
+# ==============================================================================
+
+# Log Monitoring Configuration
+
+# Root directory to search for connector log files
+ConnectorsRootPath=/opt/arcsight/connectors
+LogFileFilter=agent.log*
+
+# Alert Output Settings (File & Syslog)
+AlertLogPath=/opt/alertlogs/arcsightalerts.log
+SharedLogMonitorPath=/shared/media/arcsight/alertlogs/scripts/logmonitor
+SyslogEnabled=false
+SyslogServer=127.0.0.1
+SyslogPort=514
+SyslogFacility=16
+CefDeviceVendor=LogMonitor
+
+# ArcSight Event IDs per Function
+AlertEventID_Func1=ARC021
+AlertEventID_Func2=ARC022
+AlertEventID_Func3=ARC023
+AlertEventID_Func4=ARC024
+AlertEventID_Func5=ARC025
+AlertEventID_Func6=ARC026
+AlertEventID_Func7=ARC027
+AlertEventID_Func8=ARC028
+AlertEventID_Func9=ARC029
+AlertEventID_Func10=ARC030
+AlertEventID_Func11=ARC031
+AlertEventID_Func12=ARC032
+AlertEventID_Func13=ARC033
+AlertEventID_Func14=ARC034
+AlertEventID_Func15=ARC035
+AlertEventID_Func16=ARC036
+AlertEventID_Func17=ARC037
+AlertEventID_Func18=ARC038
+AlertEventID_Func19=ARC039
+AlertEventID_TestAlarm=ARC040
+AlertEventID_AgentStats_Missing=ARC041
+AlertEventID_AgentStats_Cache=ARC042
+AlertEventID_AgentStats_Threads=ARC043
+AlertEventID_AgentStats_Sent=ARC044
+AlertEventID_AgentStats_Throughput=ARC045
+
+# ArcSight Alert Severity per Function (WARN or CRIT)
+AlertSeverity_Func1=WARN
+AlertSeverity_Func2=WARN
+AlertSeverity_Func3=WARN
+AlertSeverity_Func4=WARN
+AlertSeverity_Func5=WARN
+AlertSeverity_Func6=WARN
+AlertSeverity_Func7=WARN
+AlertSeverity_Func8=WARN
+AlertSeverity_Func9=WARN
+AlertSeverity_Func10=WARN
+AlertSeverity_Func11=WARN
+AlertSeverity_Func12=WARN
+AlertSeverity_Func13=WARN
+AlertSeverity_Func14=WARN
+AlertSeverity_Func15=WARN
+AlertSeverity_Func16=WARN
+AlertSeverity_Func17=WARN
+AlertSeverity_Func18=WARN
+AlertSeverity_Func19=WARN
+AlertSeverity_TestAlarm=WARN
+AlertSeverity_AgentStats_Missing=WARN
+AlertSeverity_AgentStats_Cache=WARN
+AlertSeverity_AgentStats_Threads=WARN
+AlertSeverity_AgentStats_Sent=WARN
+AlertSeverity_AgentStats_Throughput=WARN
+
+# Test Alarm Configuration
+TestAlarmEnabled=true
+TestAlarmTime=06:00
+
+# AgentStats Check Configuration
+AgentStatsCheckEnabled=true
+
+# Script Operational Logging Settings
+ScriptLogPath=/opt/alertlogs/scripts/logmonitor/logmonitor.log
+MaxScriptLogSizeBytes=104857600
+
+# State Management File
+StateFilePath=/opt/alertlogs/scripts/logmonitor/monitor_state.json
+
+# Function 1 Configuration: String Pattern Occurrence Threshold
+PatternSearchEnabled=true
+PatternString=[ERROR],[FATAL]
+PatternThresholdCount=100
+PatternLookbackMinutes=15
+
+# Function 2 Configuration: Average EPS Threshold Check
+EpsSearchEnabled=true
+EpsLookbackMinutes=15
+
+# Function 3 Configuration: Connector Activity / Log Freshness Check
+ConnectorActivityCheckEnabled=true
+ConnectorMaxLogAgeMinutes=2
+
+# Function 4 Configuration: Disk Free Space Check
+DiskCheckEnabled=true
+DefaultMinDiskFreePercentThreshold=10.0
+
+# Function 5 Configuration: RAM Memory Usage Check
+RamCheckEnabled=true
+MaxRamUsagePercentThreshold=90.0
+
+# Function 6 Configuration: CPU Usage Check
+CpuCheckEnabled=true
+MaxCpuUsagePercentThreshold=90.0
+
+# Function 7 & 8 Configuration: User Password & Account Expiration Check
+# MonitoredUsers: comma separated list of local accounts, e.g. user1,user2
+UserCheckEnabled=true
+MonitoredUsers=
+PasswordExpireThresholdDays=14
+AccountExpireThresholdDays=14
+
+# Function 9 Configuration: ESM Manager Services Check (/etc/init.d/arcsight_services)
+ManagerCheckEnabled=true
+
+# Function 10 Configuration: ArcMC Services Check (/etc/init.d/arcsight_arcmc)
+ArcMCCheckEnabled=true
+
+# Function 11 Configuration: ArcSight Logger Services Check (/etc/init.d/arcsight_logger)
+LoggerCheckEnabled=true
+
+# Function 12 Configuration: ESM Manager License EPS Check (server.status.log)
+ManagerLicenseCheckEnabled=true
+
+# Function 13 Configuration: TLS Certificate Expiration Check
+TlsCertCheckEnabled=true
+TlsCertDaysThreshold=30
+
+# Function 14 Configuration: ESM Manager Java Heap Memory Check (server.status.log)
+ManagerHeapCheckEnabled=true
+ManagerMinHeapFreePercentThreshold=10.0
+
+# Function 15 Configuration: SmartConnector Java Memory Check (agent.log)
+ConnectorMemoryCheckEnabled=true
+ConnectorMinMemoryFreePercentThreshold=10.0
+
+# Function 16-19 Configuration: SmartConnector Logger SmartMessage Checks ([logStatus])
+ConnectorRawEventCheckEnabled=true
+ConnectorDropCountCheckEnabled=true
+ConnectorSlcRateCheckEnabled=true
+ConnectorStatusCheckEnabled=true
+
+# Max age (minutes) of the newest matching log line (agent.log / agent.log.1) used by
+# Function 15-19. Older entries are not evaluated (prevents alarms on outdated log lines).
+MaxLogEntryAgeMinutes=17
+
+# Function 16: Raw event flow is evaluated over the log lines of the last N minutes.
+# Alarm if the raw event counter has not increased at all within the window.
+RawEventLookbackMinutes=15
+
+# ======================================================================
+# Per-Connector Configuration Overrides
+# ======================================================================
+
+# --- Connector: windows_connector ---
+windows_connector.enabled=true
+windows_connector.pattern.enabled=true
+windows_connector.eps.enabled=true
+windows_connector.min_eps=0.01
+windows_connector.max_eps=500
+windows_connector.activity.enabled=true
+windows_connector.memory.enabled=true
+windows_connector.raw_events.enabled=true
+windows_connector.drop_count.enabled=true
+windows_connector.slc_rate.enabled=true
+windows_connector.status.enabled=true
+windows_connector.agentstats.enabled=true
+windows_connector.agentstats.missing.enabled=true
+windows_connector.agentstats.cache.enabled=true
+windows_connector.agentstats.threads.enabled=true
+windows_connector.agentstats.sent.enabled=true
+windows_connector.agentstats.throughput.enabled=true
+
+# --- Connector: syslog_connector ---
+syslog_connector.enabled=true
+syslog_connector.pattern.enabled=true
+syslog_connector.eps.enabled=true
+syslog_connector.min_eps=0.01
+syslog_connector.max_eps=500
+syslog_connector.activity.enabled=true
+syslog_connector.memory.enabled=true
+syslog_connector.raw_events.enabled=true
+syslog_connector.drop_count.enabled=true
+syslog_connector.slc_rate.enabled=true
+syslog_connector.status.enabled=true
+syslog_connector.agentstats.enabled=true
+syslog_connector.agentstats.missing.enabled=true
+syslog_connector.agentstats.cache.enabled=true
+syslog_connector.agentstats.threads.enabled=true
+syslog_connector.agentstats.sent.enabled=true
+syslog_connector.agentstats.throughput.enabled=true
