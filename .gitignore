@@ -1,0 +1,11 @@
+# Local configuration and runtime files (generated per host)
+logmonitor.properties
+logmonitor_*.properties
+update_*.flag
+monitor_state*.json
+*.log
+*.log.1
+
+# Python
+__pycache__/
+*.pyc

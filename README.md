@@ -1,0 +1,116 @@
+# ArcSight LogMonitor for Linux
+
+A single-file Python script that monitors ArcSight SmartConnectors, ESM Manager, ArcMC and Logger hosts on Linux. It runs a set of health checks, keeps alarm state between runs and reports state changes (ALARM / CLEAR) to a local alert file and, optionally, as CEF over TCP Syslog.
+
+- Python 3.6+ (tested on RHEL 8.10), standard library only
+- Designed to run from cron, e.g. every 5 minutes
+- Stateful: an alarm is sent once when a problem starts and a CLEAR once when it is resolved
+
+## Checks
+
+| # | Check | Source |
+|---|-------|--------|
+| 1 | Error pattern count (e.g. `[ERROR]`, `[FATAL]`) per connector | `agent.log`, `agent.log.1` |
+| 2 | Average EPS per connector (min/max limits) | `[logStatus]` lines |
+| 3 | Connector activity (`agent.log` recently updated) | file mtime |
+| 4–6 | Disk free space, RAM and CPU usage | OS |
+| 7–8 | Password and account expiration for local users | `chage -l` |
+| 9 | ESM Manager services | `/etc/init.d/arcsight_services status` |
+| 10 | ArcMC services | `/etc/init.d/arcsight_arcmc status` |
+| 11 | Logger services | `/etc/init.d/arcsight_logger status` |
+| 12 | ESM Manager EPS license status | `server.status.log` |
+| 13 | TLS certificate expiration (Manager, ArcMC, Logger) | `https://localhost` |
+| 14 | ESM Manager Java heap | `server.status.log` |
+| 15 | SmartConnector Java memory | `agent.log` |
+| 16 | Raw event flow (counter must increase within the lookback window) | `[logStatus]` lines |
+| 17 | Drop count | `[logStatus]` lines |
+| 18 | SLC event rate | `[logStatus]` lines |
+| 19 | Receiver / destination status | `[logStatus]` lines |
+| 20 | AgentStats: missing status line, cache (C), threads (ET/HT), sent events (S), throughput (T) | `[logStatus]` lines |
+| – | Daily test alarm (and manual test via `-SendTest`) | – |
+
+Log based checks always read `agent.log` and `agent.log.1` together, sorted by each line's own timestamp, so the newest data is used even right after a log rotation. Values older than `MaxLogEntryAgeMinutes` are not evaluated.
+
+Every check can be enabled or disabled globally, and connector checks also per connector and per sub-check. When a check is switched off, a single CLEAR saying the check has been disabled is sent at the run where the change is detected.
+
+## Installation
+
+```bash
+mkdir -p /opt/alertlogs/scripts/logmonitor
+cp logmonitor.py /opt/alertlogs/scripts/logmonitor/
+cd /opt/alertlogs/scripts/logmonitor
+
+# Discover connectors and generate logmonitor.properties next to the script
+python3 logmonitor.py -UpdateConfig -Debug
+
+# Review and edit logmonitor.properties, then run the checks
+python3 logmonitor.py -Check -Debug
+```
+
+Example cron entry:
+
+```cron
+*/5 * * * * /usr/bin/python3 /opt/alertlogs/scripts/logmonitor/logmonitor.py -Check >/dev/null 2>&1
+```
+
+Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alarm, `1` = configuration error.
+
+## Usage
+
+| Option | Description |
+|--------|-------------|
+| `-Check` | Run all enabled checks |
+| `-UpdateConfig` | Scan the connector directory and create or update `logmonitor.properties`. Existing values are kept |
+| `-CheckConfig [-Global] [-NonDefault]` | Compare the configuration with the default values |
+| `-Status [-Alert] [-Local] [-Message]` | Show the current status of all hosts from the shared state files |
+| `-SendTest` | Send a manual test alarm (cleared on the next `-Check`) |
+| `-ResetMonitoring` | Delete state and alert files |
+| `-ResetConfig` | Delete the configuration and run `-UpdateConfig` |
+| `-ConnectorPath <path>` | Override the connector root directory |
+| `-Debug` | Print log output to the console, with colors |
+
+Run `python3 logmonitor.py -h` for the full help text.
+
+## Configuration
+
+`-UpdateConfig` writes `logmonitor.properties` in the same directory as the script. Settings you will usually want to look at:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `ConnectorsRootPath` | auto | Connector root. If the directory exists it is used; otherwise `/opt/connectors` or `/opt/arcsight/connectors` |
+| `AlertLogPath` | `/opt/alertlogs/arcsightalerts.log` | Stateful alert file |
+| `SharedLogMonitorPath` | `/shared/media/arcsight/alertlogs/scripts/logmonitor` | Shared directory for state and config sync between hosts |
+| `SyslogEnabled` | `false` | Send CEF over TCP Syslog |
+| `SyslogServer` / `SyslogPort` | `127.0.0.1` / `514` | Syslog destination |
+| `CefDeviceVendor` | `LogMonitor` | CEF Device Vendor field |
+| `MonitoredUsers` | *(empty)* | Comma separated local accounts for checks 7–8 |
+| `MaxLogEntryAgeMinutes` | `17` | Older log values are not evaluated |
+| `RawEventLookbackMinutes` | `15` | Window for the raw event flow check |
+| `AlertEventID_*` / `AlertSeverity_*` | `ARC021`–`ARC045` / `WARN` | Event ID and severity per check |
+
+Per connector settings use the connector directory name as prefix, for example:
+
+```properties
+myconnector.enabled=true
+myconnector.min_eps=0.01
+myconnector.max_eps=500
+myconnector.agentstats.sent.enabled=false
+```
+
+## Alert format
+
+`arcsightalerts.log`:
+
+```
+<MM DD YY HH:MM:SS> <SEVERITY|CLEAR>|<STATE_KEY>|<EVENT_ID>|<MESSAGE>
+```
+
+An ALARM and its CLEAR share the same `STATE_KEY`, so they can be correlated in the SIEM. The same line is sent in the CEF field `cs2` (`AlertLine`) when Syslog is enabled.
+
+## Central configuration sync
+
+To push a new configuration to a host, put `logmonitor_<hostname>.properties` and an empty `update_<hostname>.flag` in `SharedLogMonitorPath`. On the next run the host copies the file to its local `logmonitor.properties` and removes the flag file. Each host also copies its current configuration and state to the shared directory, which is what `-Status` and `-CheckConfig -Global` read.
+
+## License
+
+[MIT](LICENSE) © 2026 Lars Niklasson
