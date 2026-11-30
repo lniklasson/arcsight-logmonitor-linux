@@ -22,10 +22,16 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.23.0
+VERSION     : 3.24.0
 DATE        : 2026-11-30
 
 CHANGELOG   :
+  v3.24.0 (2026-11-30)
+    - New option --copy-to-shared (-CopyToShared). Copying logmonitor.properties and the
+      state file to the shared directories (SharedLogMonitorPath and the central scripts
+      path) now only happens when this option is given. Without it nothing is written to
+      the shared paths. -Status and -CheckConfig -Global only show hosts that run with it.
+      The flag-file based central config update still works without the option.
   v3.23.0 (2026-11-30)
     - Run lock: runs that write state or configuration take an exclusive lock
       (logmonitor.lock next to the state file), so two runs started at the same time,
@@ -197,6 +203,9 @@ CHECK_PARENT = {child: group for group, children in CHECK_GROUPS.items() for chi
 RUN_ONLY_CHECKS = set()
 EXCLUDED_CHECKS = set()
 
+# Set from --copy-to-shared in main(): copy config and state to the shared directories
+COPY_TO_SHARED = False
+
 def resolve_check_ids(values):
     """
     Converts --run-only / --exclude-check values to a set of check ids.
@@ -288,8 +297,8 @@ PARAMETERS:
 
   -UpdateConfig / --update-config
       Scan connectors directory and update logmonitor.properties.
-      Copies the resulting config to /shared/media/arcsight/alertlogs/scripts
-      as logmonitor_<hostname>.properties.
+      With --copy-to-shared the resulting config is also copied to
+      /shared/media/arcsight/alertlogs/scripts as logmonitor_<hostname>.properties.
 
   -CheckConfig / --check-config
       Compares current logmonitor.properties against default generated values.
@@ -313,6 +322,7 @@ PARAMETERS:
 
   -Status / --status
       Reads state files in SharedLogMonitorPath and prints a health overview.
+      Hosts must run -Check with --copy-to-shared to appear here.
 
   -Alert / --alert
       Optional filter used with -Status. Restricts output to show ALARM statuses only.
@@ -336,6 +346,12 @@ PARAMETERS:
 
   --show-checks   (alias -ShowChecks)
       List the check ids that can be used with --run-only and --exclude-check.
+
+  --copy-to-shared   (alias -CopyToShared)
+      Copy logmonitor.properties and the state file to the shared directories
+      (SharedLogMonitorPath and /shared/media/arcsight/alertlogs/scripts).
+      Off by default: without this option nothing is written to the shared paths.
+      -Status and -CheckConfig -Global only show hosts that run with this option.
 
   -ConnectorPath <Path>
       Optional. Limit execution or specify custom root directory for connectors.
@@ -384,6 +400,7 @@ CENTRAL CONFIG SYNC (FLAG FILE):
      it detects the flag file, copies 'logmonitor_<hostname>.properties' to replace
      the local 'logmonitor.properties', reloads the configuration, and automatically
      deletes the 'update_<hostname>.flag' file.
+     This works with or without --copy-to-shared (it only reads from the shared path).
 
 EXAMPLES:
   python3 logmonitor.py -UpdateConfig -Debug
@@ -424,6 +441,7 @@ def parse_arguments():
     parser.add_argument("-RunOnly", "--run-only", dest="run_only", action="append", default=[], metavar="CHECK", help="Run only the given check(s). Implies -Check. See --show-checks.")
     parser.add_argument("-ExcludeCheck", "--exclude-check", dest="exclude_check", action="append", default=[], metavar="CHECK", help="Skip the given check(s) even if enabled. Implies -Check. See --show-checks.")
     parser.add_argument("-ShowChecks", "--show-checks", dest="show_checks", action="store_true", help="List check ids for --run-only / --exclude-check.")
+    parser.add_argument("-CopyToShared", "--copy-to-shared", dest="copy_to_shared", action="store_true", help="Copy config and state to the shared directories (off by default).")
 
     args, unknown = parser.parse_known_args()
 
@@ -621,6 +639,11 @@ def sync_config_from_shared_if_flagged():
             write_log(f"Failed to remove flag file '{flag_file_path}': {e}", level="WARN")
 
 def sync_config_to_shared():
+    """Copies logmonitor.properties to SharedLogMonitorPath and CENTRAL_SCRIPTS_PATH (only with --copy-to-shared)."""
+    if not COPY_TO_SHARED:
+        write_log("Config not copied to shared paths (use --copy-to-shared to enable).", level="DEBUG")
+        return
+
     sys_hostname = socket.gethostname()
     shared_dir_path = get_cfg_val("SharedLogMonitorPath", DEFAULT_SHARED_PATH)
     shared_config_path = os.path.join(shared_dir_path, f"logmonitor_{sys_hostname}.properties")
@@ -720,6 +743,10 @@ def save_state():
         fix_owner(state_file_path)
     except Exception as e:
         write_log(f"Failed to save local state file: {e}", level="WARN")
+
+    if not COPY_TO_SHARED:
+        write_log("State file not copied to shared path (use --copy-to-shared to enable).", level="DEBUG")
+        return
 
     try:
         make_dirs(shared_dir_path)
@@ -1696,9 +1723,10 @@ def get_user_expiration_info(username):
         return None, None, f"Error running chage for '{username}': {e}"
 
 def main():
-    global IS_DEBUG_MODE, previous_state, current_state, RUN_ONLY_CHECKS, EXCLUDED_CHECKS
+    global IS_DEBUG_MODE, previous_state, current_state, RUN_ONLY_CHECKS, EXCLUDED_CHECKS, COPY_TO_SHARED
     args = parse_arguments()
     IS_DEBUG_MODE = args.debug
+    COPY_TO_SHARED = args.copy_to_shared
 
     if args.show_checks:
         show_check_list()

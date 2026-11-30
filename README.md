@@ -53,6 +53,8 @@ Example cron entry:
 */5 * * * * /usr/bin/python3 /opt/alertlogs/scripts/logmonitor/logmonitor.py -Check >/dev/null 2>&1
 ```
 
+Add `--copy-to-shared` if the host should publish its configuration and state to the shared directory, which `-Status` and `-CheckConfig -Global` read. See [Central configuration sync](#central-configuration-sync).
+
 Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alarm, `1` = configuration error, `3` = skipped because another run held the lock for longer than `LockTimeoutSeconds`.
 
 ## Usage
@@ -62,13 +64,14 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `-Check` | Run all enabled checks |
 | `-UpdateConfig` | Scan the connector directory and create or update `logmonitor.properties`. Existing values are kept |
 | `-CheckConfig [-Global] [-NonDefault]` | Compare the configuration with the default values |
-| `-Status [-Alert] [-Local] [-Message]` | Show the current status of all hosts from the shared state files |
+| `-Status [-Alert] [-Local] [-Message]` | Show the current status of all hosts from the shared state files (hosts running with `--copy-to-shared`) |
 | `-SendTest` | Send a manual test alarm (cleared on the next `-Check`) |
 | `-ResetMonitoring` | Delete state and alert files |
 | `-ResetConfig` | Delete the configuration and run `-UpdateConfig` |
 | `--run-only <check>` | Run only the given check(s). Implies `-Check` |
 | `--exclude-check <check>` | Skip the given check(s), even if enabled, and run everything else. Implies `-Check` |
 | `--show-checks` | List the check ids for `--run-only` and `--exclude-check` |
+| `--copy-to-shared` | Copy the configuration and state file to the shared directories. Off by default |
 | `-ConnectorPath <path>` | Override the connector root directory |
 | `-Debug` | Print log output to the console, with colors |
 
@@ -147,7 +150,14 @@ An ALARM and its CLEAR share the same `STATE_KEY`, so they can be correlated in 
 
 ## Central configuration sync
 
-To push a new configuration to a host, put `logmonitor_<hostname>.properties` and an empty `update_<hostname>.flag` in `SharedLogMonitorPath`. On the next run the host copies the file to its local `logmonitor.properties` and removes the flag file. Each host also copies its current configuration and state to the shared directory, which is what `-Status` and `-CheckConfig -Global` read.
+To push a new configuration to a host, put `logmonitor_<hostname>.properties` and an empty `update_<hostname>.flag` in `SharedLogMonitorPath`. On the next run the host copies the file to its local `logmonitor.properties` and removes the flag file. This works with or without `--copy-to-shared`, since it only reads from the shared directory.
+
+Copying in the other direction is opt-in. Only when a run is started with `--copy-to-shared` does the host write to the shared directories:
+
+- `logmonitor_<hostname>.properties` to `SharedLogMonitorPath` and to `/shared/media/arcsight/alertlogs/scripts`
+- `monitor_state_<hostname>.json` to `SharedLogMonitorPath`
+
+These are the files `-Status` and `-CheckConfig -Global` read, so a host that never runs with `--copy-to-shared` does not appear there. Without the option nothing is written to the shared paths.
 
 ## License
 
