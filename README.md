@@ -105,7 +105,7 @@ python3 logmonitor.py -Check --exclude-check manager,license,heap
 
 This is safe because:
 
-- **Run lock**: every run that writes state or configuration takes an exclusive lock (`logmonitor.lock` next to the state file). A run that starts while another is active waits up to `LockTimeoutSeconds` (default 120) and is otherwise skipped with exit code `3`, so the two runs never overwrite each other's state.
+- **Run lock**: every run that writes state or configuration takes an exclusive lock on `logmonitor.lock` next to the state file (when the user can open it) and on `/tmp/logmonitor_<id>.lock`, which every user can use. The lock files stay in place between runs; a run is only active while it holds the lock. A run that starts while another is active waits up to `LockTimeoutSeconds` (default 120) and is otherwise skipped with exit code `3`, so the two runs never overwrite each other's state.
 - **File ownership**: when running as root, files and directories the script creates are given the owner in `FileOwner` (`user` or `user:group`), or the owner of the script directory if `FileOwner` is empty. Root-owned files left by earlier runs are repaired as well. Install the script in a directory owned by the service user, or set `FileOwner`.
 
 ## Configuration

@@ -22,10 +22,16 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.24.0
+VERSION     : 3.24.1
 DATE        : 2026-11-30
 
 CHANGELOG   :
+  v3.24.1 (2026-11-30)
+    - Run lock: in addition to logmonitor.lock next to the state file, every run also
+      locks /tmp/logmonitor_<id>.lock (id derived from the state directory), which all
+      users can open. Previously a user that could not create logmonitor.lock in the state
+      directory (e.g. a directory created by root) ran without any lock and logged the
+      warning "Could not open lock file". That warning is removed.
   v3.24.0 (2026-11-30)
     - New option --copy-to-shared (-CopyToShared). Copying logmonitor.properties and the
       state file to the shared directories (SharedLogMonitorPath and the central scripts
@@ -373,9 +379,11 @@ LOG FILE HANDLING (logmonitor.log):
     the log level [SYSLOG].
 
 RUNNING AS SEVERAL USERS (e.g. root and a service user):
-  - Runs that write state or configuration take an exclusive lock (logmonitor.lock
-    next to the state file). A second run waits up to LockTimeoutSeconds (default 120)
-    and is otherwise skipped with exit code 3.
+  - Runs that write state or configuration take an exclusive lock on logmonitor.lock
+    next to the state file (when the user can open it) and on /tmp/logmonitor_<id>.lock,
+    which every user can use. The lock files stay in place between runs; a run is
+    active only while it holds the lock. A second run waits up to LockTimeoutSeconds
+    (default 120) and is otherwise skipped with exit code 3.
   - When run as root, files and directories created by the script are given the owner
     in FileOwner (user or user:group), or the owner of the script directory when empty,
     so the other user can keep writing to them. Root-owned files are repaired too.
@@ -560,8 +568,8 @@ def make_dirs(dir_path):
 
 def acquire_run_lock():
     """
-    Takes an exclusive lock (logmonitor.lock next to the state file) so that two runs never
-    read and write the state file at the same time, e.g. a root cron job with --run-only and
+    Takes an exclusive lock (logmonitor.lock next to the state file and /tmp/logmonitor_<id>.lock)
+    so that two runs never read and write the state file at the same time, e.g. a root cron job with --run-only and
     a service user's normal run starting in the same minute. Waits up to LockTimeoutSeconds
     (default 120) for another run to finish. Returns False if the lock could not be taken in
     time; True when the lock is held or locking is not available. The lock is released
@@ -574,42 +582,77 @@ def acquire_run_lock():
         return True
 
     state_file_path = get_cfg_val("StateFilePath", "/opt/alertlogs/scripts/logmonitor/monitor_state.json")
-    lock_path = os.path.join(os.path.dirname(state_file_path), "logmonitor.lock")
+    state_dir = os.path.dirname(os.path.abspath(state_file_path))
     try:
         timeout = float(get_cfg_val("LockTimeoutSeconds", "120"))
     except ValueError:
         timeout = 120.0
 
-    try:
-        make_dirs(os.path.dirname(lock_path))
-        try:
-            handle = open(lock_path, "a")
-        except PermissionError:
-            handle = open(lock_path, "r")
-        fix_owner(lock_path)
-    except OSError as e:
-        write_log(f"Could not open lock file '{lock_path}': {e}. Continuing without lock.", level="WARN")
+    # Two lock files are used, always in this order:
+    #   1. logmonitor.lock next to the state file (if this user can open or create it)
+    #   2. logmonitor_<id>.lock in the system temp directory (/tmp), shared by all users of the
+    #      same state file (the id is derived from the state directory)
+    # Every run locks each of them that it can open. The temp lock is always available, so all
+    # users share at least one lock even when only some of them may create files in the state
+    # directory (e.g. a directory created by root). The fixed order prevents deadlocks.
+    import hashlib
+    import tempfile
+    state_dir_id = hashlib.md5(state_dir.encode("utf-8")).hexdigest()[:12]
+    lock_candidates = [
+        os.path.join(state_dir, "logmonitor.lock"),
+        os.path.join(tempfile.gettempdir(), f"logmonitor_{state_dir_id}.lock"),
+    ]
+
+    handles = []
+    for index, candidate in enumerate(lock_candidates):
+        if index == 0:
+            try:
+                make_dirs(state_dir)
+            except OSError:
+                pass
+        handle = None
+        for mode in ("a", "r"):  # "r" is enough for flock on a lock file created by another user
+            try:
+                handle = open(candidate, mode)
+                break
+            except OSError:
+                handle = None
+        if handle is None:
+            continue
+        if index == 0:
+            fix_owner(candidate)
+        else:
+            try:
+                os.chmod(candidate, 0o666)  # let every user open the shared temp lock
+            except OSError:
+                pass
+        handles.append((candidate, handle))
+
+    if not handles:
+        write_log("No lock file could be opened (state and temp directory not writable). Continuing without lock.", level="DEBUG")
         return True
 
     deadline = time.time() + timeout
     waiting_logged = False
-    while True:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except OSError:
-            if time.time() >= deadline:
-                handle.close()
-                write_log(f"Another logmonitor run has held the lock '{lock_path}' for more than {timeout:.0f}s. Skipping this run.", level="WARN")
-                return False
-            if not waiting_logged:
-                write_log(f"Another logmonitor run is active. Waiting for lock '{lock_path}' (max {timeout:.0f}s)...")
-                waiting_logged = True
-            time.sleep(1)
+    for lock_path, handle in handles:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    for _, h in handles:
+                        h.close()
+                    write_log(f"Another logmonitor run has held the lock '{lock_path}' for more than {timeout:.0f}s. Skipping this run.", level="WARN")
+                    return False
+                if not waiting_logged:
+                    write_log(f"Another logmonitor run is active. Waiting for lock '{lock_path}' (max {timeout:.0f}s)...")
+                    waiting_logged = True
+                time.sleep(1)
 
     if waiting_logged:
         write_log("Lock acquired, continuing.")
-    _run_lock_handle = handle
+    _run_lock_handle = [h for _, h in handles]
     return True
 
 def sync_config_from_shared_if_flagged():
