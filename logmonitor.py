@@ -22,10 +22,20 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.21.33
-DATE        : 2026-10-13
+VERSION     : 3.22.0
+DATE        : 2026-11-30
 
 CHANGELOG   :
+  v3.22.0 (2026-11-30)
+    - New option --run-only <CHECK> (-RunOnly): run only the given check(s). Implies -Check.
+      The check must still be enabled in logmonitor.properties.
+    - New option --exclude-check <CHECK> (-ExcludeCheck): skip the given check(s) even if
+      enabled in logmonitor.properties and run everything else as usual. Implies -Check.
+    - New option --show-checks (-ShowChecks): list the check ids for the two options above.
+    - Checks can be given as id or function number, comma separated or repeated.
+      AgentStats sub-checks can be selected individually (e.g. agentstats_sent).
+    - Skipped checks keep their state: no ALARM, CLEAR or 'check disabled' message is
+      generated for them, and they continue from the same state on the next normal run.
   v3.21.33 (2026-10-13)
     - AgentStats "sent events" (S) check rewritten. It no longer compares against values
       stored from previous script runs (lastS/lastChangeTime), which caused false alarms
@@ -135,6 +145,113 @@ def get_dynamic_connectors_path(arg_path=""):
         return "/opt/connectors"
     return "/opt/arcsight/connectors"
 
+# ----------------------------------------------------------------------
+# Check selection (--run-only / --exclude-check / --show-checks)
+# ----------------------------------------------------------------------
+# (check id, function number, description, enable setting(s) in logmonitor.properties)
+CHECK_DEFINITIONS = [
+    ("testalarm", "-", "Daily scheduled test alarm", "TestAlarmEnabled"),
+    ("pattern", "1", "Error pattern count per connector", "PatternSearchEnabled, <connector>.pattern.enabled"),
+    ("eps", "2", "Average EPS per connector (min/max)", "EpsSearchEnabled, <connector>.eps.enabled"),
+    ("activity", "3", "Connector activity (agent.log updated)", "ConnectorActivityCheckEnabled, <connector>.activity.enabled"),
+    ("disk", "4", "Disk free space", "DiskCheckEnabled"),
+    ("ram", "5", "RAM usage", "RamCheckEnabled"),
+    ("cpu", "6", "CPU usage", "CpuCheckEnabled"),
+    ("password", "7", "User password expiration", "UserCheckEnabled"),
+    ("account", "8", "User account expiration", "UserCheckEnabled"),
+    ("manager", "9", "ESM Manager services", "ManagerCheckEnabled"),
+    ("arcmc", "10", "ArcMC services", "ArcMCCheckEnabled"),
+    ("logger", "11", "ArcSight Logger services", "LoggerCheckEnabled"),
+    ("license", "12", "ESM Manager EPS license status", "ManagerLicenseCheckEnabled"),
+    ("tls", "13", "TLS certificate expiration", "TlsCertCheckEnabled"),
+    ("heap", "14", "ESM Manager Java heap", "ManagerHeapCheckEnabled"),
+    ("memory", "15", "SmartConnector Java memory", "ConnectorMemoryCheckEnabled, <connector>.memory.enabled"),
+    ("raw_events", "16", "Raw event flow", "ConnectorRawEventCheckEnabled, <connector>.raw_events.enabled"),
+    ("drop_count", "17", "Drop count", "ConnectorDropCountCheckEnabled, <connector>.drop_count.enabled"),
+    ("slc_rate", "18", "SLC event rate", "ConnectorSlcRateCheckEnabled, <connector>.slc_rate.enabled"),
+    ("status", "19", "Receiver / destination status", "ConnectorStatusCheckEnabled, <connector>.status.enabled"),
+    ("agentstats", "20", "AgentStats - all sub-checks below", "AgentStatsCheckEnabled, <connector>.agentstats.enabled"),
+    ("agentstats_missing", "20", "  AgentStats: [logStatus] line missing", "<connector>.agentstats.missing.enabled"),
+    ("agentstats_cache", "20", "  AgentStats: cache (C) > 0", "<connector>.agentstats.cache.enabled"),
+    ("agentstats_threads", "20", "  AgentStats: threads (ET/HT)", "<connector>.agentstats.threads.enabled"),
+    ("agentstats_sent", "20", "  AgentStats: sent events (S) not changing", "<connector>.agentstats.sent.enabled"),
+    ("agentstats_throughput", "20", "  AgentStats: throughput (T) is 0", "<connector>.agentstats.throughput.enabled"),
+]
+CHECK_IDS = [c[0] for c in CHECK_DEFINITIONS]
+CHECK_GROUPS = {"agentstats": [c for c in CHECK_IDS if c.startswith("agentstats_")]}
+CHECK_PARENT = {child: group for group, children in CHECK_GROUPS.items() for child in children}
+
+# Set from --run-only / --exclude-check in main()
+RUN_ONLY_CHECKS = set()
+EXCLUDED_CHECKS = set()
+
+def resolve_check_ids(values):
+    """
+    Converts --run-only / --exclude-check values to a set of check ids.
+    Accepts check ids or function numbers (e.g. raw_events or 16), comma separated
+    and/or given several times. Raises ValueError for unknown values.
+    """
+    by_number = {}
+    for check_id, func_no, _, _ in CHECK_DEFINITIONS:
+        if func_no != "-" and check_id not in CHECK_PARENT:
+            by_number[func_no] = check_id
+
+    result = set()
+    unknown = []
+    for value in values or []:
+        for item in str(value).split(","):
+            key = item.strip().lower().replace("-", "_")
+            if not key:
+                continue
+            if key.startswith("func") and key[4:].isdigit():
+                key = key[4:]
+            if key in CHECK_IDS:
+                result.add(key)
+            elif key in by_number:
+                result.add(by_number[key])
+            else:
+                unknown.append(item.strip())
+    if unknown:
+        raise ValueError(f"Unknown check(s): {', '.join(unknown)}. Use --show-checks to list valid checks.")
+    return result
+
+def check_selected(check_id):
+    """
+    True if a check should run according to --run-only / --exclude-check.
+    The settings in logmonitor.properties still decide whether a selected check is enabled.
+    A check that is not selected is skipped completely: its state is kept unchanged and
+    no ALARM, CLEAR or 'check disabled' message is generated for it.
+    """
+    parent = CHECK_PARENT.get(check_id)
+    children = CHECK_GROUPS.get(check_id, [])
+
+    if check_id in EXCLUDED_CHECKS or (parent is not None and parent in EXCLUDED_CHECKS):
+        return False
+    if RUN_ONLY_CHECKS:
+        return (check_id in RUN_ONLY_CHECKS
+                or (parent is not None and parent in RUN_ONLY_CHECKS)
+                or any(child in RUN_ONLY_CHECKS for child in children))
+    return True
+
+def show_check_list():
+    print("=" * 120)
+    print(" Available checks for --run-only / --exclude-check")
+    print("=" * 120)
+    print(f" {'Check ID':<26}{'Func':<6}{'Description':<44}Enabled by (logmonitor.properties)")
+    print("-" * 120)
+    for check_id, func_no, description, settings in CHECK_DEFINITIONS:
+        id_col = ("  " + check_id) if check_id in CHECK_PARENT else check_id
+        print(f" {id_col:<26}{func_no:<6}{description:<44}{settings}")
+    print("-" * 120)
+    print(" Values can be a check id or a function number (e.g. raw_events or 16). Several checks can be")
+    print(" given comma separated or by repeating the option. 'agentstats' selects all AgentStats sub-checks.")
+    print("")
+    print(" Examples:")
+    print("   python3 logmonitor.py --run-only raw_events -Debug")
+    print("   python3 logmonitor.py --run-only agentstats_sent,drop_count -Debug")
+    print("   python3 logmonitor.py -Check --exclude-check tls --exclude-check cpu")
+    print("=" * 120)
+
 def print_help_menu():
     print("""
 ======================================================================
@@ -194,6 +311,20 @@ PARAMETERS:
   -Message / --message
       Optional flag used with -Status. Displays the latest message for both ALARM and CLEAR.
 
+  --run-only <CHECK>   (alias -RunOnly)
+      Run only the given check(s). Implies -Check. The check must still be enabled
+      in logmonitor.properties. All other checks are skipped and keep their state.
+
+  --exclude-check <CHECK>   (alias -ExcludeCheck)
+      Skip the given check(s) even if enabled in logmonitor.properties and run
+      everything else as usual. Implies -Check. Skipped checks keep their state.
+
+      Both options accept a check id or a function number, comma separated or
+      repeated, e.g. --run-only raw_events,drop_count or --exclude-check 13.
+
+  --show-checks   (alias -ShowChecks)
+      List the check ids that can be used with --run-only and --exclude-check.
+
   -ConnectorPath <Path>
       Optional. Limit execution or specify custom root directory for connectors.
 
@@ -238,6 +369,9 @@ EXAMPLES:
   python3 logmonitor.py -CheckConfig
   python3 logmonitor.py -CheckConfig -Global -NonDefault
   python3 logmonitor.py -Check
+  python3 logmonitor.py --show-checks
+  python3 logmonitor.py --run-only raw_events -Debug
+  python3 logmonitor.py -Check --exclude-check tls,cpu
   python3 logmonitor.py -ResetMonitoring -Debug
   python3 logmonitor.py -Status -Local -Message
 ======================================================================
@@ -265,9 +399,18 @@ def parse_arguments():
     parser.add_argument("-Local", "--local", action="store_true", help="Filter -Status output to show only checks for the current host.")
     parser.add_argument("-Message", "--message", action="store_true", help="Optional with -Status. Includes the latest message for both ALARM and CLEAR.")
 
+    parser.add_argument("-RunOnly", "--run-only", dest="run_only", action="append", default=[], metavar="CHECK", help="Run only the given check(s). Implies -Check. See --show-checks.")
+    parser.add_argument("-ExcludeCheck", "--exclude-check", dest="exclude_check", action="append", default=[], metavar="CHECK", help="Skip the given check(s) even if enabled. Implies -Check. See --show-checks.")
+    parser.add_argument("-ShowChecks", "--show-checks", dest="show_checks", action="store_true", help="List check ids for --run-only / --exclude-check.")
+
     args, unknown = parser.parse_known_args()
 
-    if args.help or len(sys.argv) == 1 or (not args.check and not args.send_test and not args.update_config and not args.status and not args.reset_monitoring and not args.reset_config and not args.check_config):
+    # --run-only / --exclude-check imply -Check when no other action is given
+    if (args.run_only or args.exclude_check) and not (args.check or args.send_test or args.update_config or args.status
+                                                      or args.reset_monitoring or args.reset_config or args.check_config):
+        args.check = True
+
+    if args.help or len(sys.argv) == 1 or (not args.check and not args.show_checks and not args.send_test and not args.update_config and not args.status and not args.reset_monitoring and not args.reset_config and not args.check_config):
         print_help_menu()
         sys.exit(0)
 
@@ -1402,9 +1545,20 @@ def get_user_expiration_info(username):
         return None, None, f"Error running chage for '{username}': {e}"
 
 def main():
-    global IS_DEBUG_MODE, previous_state, current_state
+    global IS_DEBUG_MODE, previous_state, current_state, RUN_ONLY_CHECKS, EXCLUDED_CHECKS
     args = parse_arguments()
     IS_DEBUG_MODE = args.debug
+
+    if args.show_checks:
+        show_check_list()
+        sys.exit(0)
+
+    try:
+        RUN_ONLY_CHECKS = resolve_check_ids(args.run_only)
+        EXCLUDED_CHECKS = resolve_check_ids(args.exclude_check)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
 
     if args.status:
         show_status(alerts_only=args.alert, local_only=args.local, show_message=args.message)
@@ -1952,6 +2106,12 @@ def main():
 
         load_state()
         write_log(f"Starting monitoring checks against {CONFIG_FILE}")
+        if RUN_ONLY_CHECKS:
+            write_log(f"Check selection: --run-only {', '.join(sorted(RUN_ONLY_CHECKS))} (all other checks skipped, their state is kept)")
+        if EXCLUDED_CHECKS:
+            write_log(f"Check selection: --exclude-check {', '.join(sorted(EXCLUDED_CHECKS))} (skipped, their state is kept)")
+        if RUN_ONLY_CHECKS and not [c for c in CHECK_IDS if check_selected(c)]:
+            write_log("Check selection: every --run-only check is also excluded. Nothing to run.", level="WARN")
 
         # Max allowed age of the newest matching log line before a value is considered outdated
         try:
@@ -1960,7 +2120,7 @@ def main():
             max_log_entry_age_min = 17.0
 
         # --- Test Alarm Check (Scheduled daily at TestAlarmTime, fires once then clears) ---
-        if get_cfg_bool("TestAlarmEnabled", "true"):
+        if check_selected("testalarm") and get_cfg_bool("TestAlarmEnabled", "true"):
             test_evid = get_cfg_val("AlertEventID_TestAlarm", "ARC040")
             test_sev = get_cfg_val("AlertSeverity_TestAlarm", "WARN")
             target_time_str = get_cfg_val("TestAlarmTime", "06:00")
@@ -2037,9 +2197,11 @@ def main():
         evid_t = get_cfg_val("AlertEventID_AgentStats_Throughput", "ARC045")
         sev_t = get_cfg_val("AlertSeverity_AgentStats_Throughput", "WARN")
 
-        write_log("--- CHECK (Func 20): Advanced AgentStats Separate Checks ---")
+        agentstats_paths = target_paths if check_selected("agentstats") else []
+        if agentstats_paths:
+            write_log("--- CHECK (Func 20): Advanced AgentStats Separate Checks ---")
 
-        for path in target_paths:
+        for path in agentstats_paths:
             connector_name = os.path.basename(path)
 
             key_missing = f"{connector_name}_agentstats_missing"
@@ -2052,6 +2214,8 @@ def main():
             def clear_disabled_agentstats_check(mon_key, evid):
                 sub_name = mon_key[len(connector_name) + len("_agentstats_"):]
                 sub_label = {"t": "throughput"}.get(sub_name, sub_name)
+                if not check_selected(f"agentstats_{sub_label}"):
+                    return  # skipped via --run-only / --exclude-check
                 handle_check_disabled(mon_key, evid, f"Connector [{connector_name}]: agentstats {sub_label}")
 
             # Check whether AgentStats is disabled globally, per connector, or for a specific sub-check
@@ -2066,11 +2230,11 @@ def main():
                 clear_disabled_agentstats_check(key_t, evid_t)
                 continue
 
-            sub_missing_en = get_cfg_bool(f"{connector_name}.agentstats.missing.enabled", "true")
-            sub_cache_en = get_cfg_bool(f"{connector_name}.agentstats.cache.enabled", "true")
-            sub_threads_en = get_cfg_bool(f"{connector_name}.agentstats.threads.enabled", "true")
-            sub_sent_en = get_cfg_bool(f"{connector_name}.agentstats.sent.enabled", "true")
-            sub_throughput_en = get_cfg_bool(f"{connector_name}.agentstats.throughput.enabled", "true")
+            sub_missing_en = check_selected("agentstats_missing") and get_cfg_bool(f"{connector_name}.agentstats.missing.enabled", "true")
+            sub_cache_en = check_selected("agentstats_cache") and get_cfg_bool(f"{connector_name}.agentstats.cache.enabled", "true")
+            sub_threads_en = check_selected("agentstats_threads") and get_cfg_bool(f"{connector_name}.agentstats.threads.enabled", "true")
+            sub_sent_en = check_selected("agentstats_sent") and get_cfg_bool(f"{connector_name}.agentstats.sent.enabled", "true")
+            sub_throughput_en = check_selected("agentstats_throughput") and get_cfg_bool(f"{connector_name}.agentstats.throughput.enabled", "true")
 
             # Disabled sub-checks are handled up front so they are reported even if no log line is found below
             if not sub_missing_en:
@@ -2233,9 +2397,11 @@ def main():
         event_id_f1 = get_cfg_val("AlertEventID_Func1", "ARC021")
         severity_f1 = get_cfg_val("AlertSeverity_Func1", "WARN")
 
-        write_log(f"--- CHECK (Func 1): Pattern Search ---")
+        pattern_paths = target_paths if check_selected("pattern") else []
+        if pattern_paths:
+            write_log(f"--- CHECK (Func 1): Pattern Search ---")
 
-        for path in target_paths:
+        for path in pattern_paths:
             connector_name = os.path.basename(path)
             mon_key = f"{connector_name}_pattern"
             is_check_active = global_pattern_enabled and get_cfg_bool(f"{connector_name}.enabled", "true") and get_cfg_bool(f"{connector_name}.pattern.enabled", "true")
@@ -2292,9 +2458,11 @@ def main():
         event_id_f2 = get_cfg_val("AlertEventID_Func2", "ARC022")
         severity_f2 = get_cfg_val("AlertSeverity_Func2", "WARN")
 
-        write_log(f"--- CHECK (Func 2): Connector EPS (Window: 2-17 min ago) ---")
+        eps_paths = target_paths if check_selected("eps") else []
+        if eps_paths:
+            write_log(f"--- CHECK (Func 2): Connector EPS (Window: 2-17 min ago) ---")
 
-        for path in target_paths:
+        for path in eps_paths:
             connector_name = os.path.basename(path)
             mon_key = f"{connector_name}_eps"
             is_check_active = global_eps_enabled and get_cfg_bool(f"{connector_name}.enabled", "true") and get_cfg_bool(f"{connector_name}.eps.enabled", "true")
@@ -2352,9 +2520,11 @@ def main():
         event_id_f3 = get_cfg_val("AlertEventID_Func3", "ARC023")
         severity_f3 = get_cfg_val("AlertSeverity_Func3", "WARN")
 
-        write_log(f"--- CHECK (Func 3): Connector Activity Check (agent.log modified <= {max_age_min} min) ---")
+        activity_paths = target_paths if check_selected("activity") else []
+        if activity_paths:
+            write_log(f"--- CHECK (Func 3): Connector Activity Check (agent.log modified <= {max_age_min} min) ---")
 
-        for path in target_paths:
+        for path in activity_paths:
             connector_name = os.path.basename(path)
             mon_key = f"connector_{connector_name}_activity"
             is_check_active = global_act_enabled and get_cfg_bool(f"{connector_name}.enabled", "true") and get_cfg_bool(f"{connector_name}.activity.enabled", "true")
@@ -2412,7 +2582,15 @@ def main():
             ("TlsCertCheckEnabled", "AlertEventID_Func13", "ARC033", lambda k: k.endswith("_tls_cert"), lambda k: f"TLS certificate [{k[:-9]}]"),
             ("ManagerHeapCheckEnabled", "AlertEventID_Func14", "ARC034", lambda k: k == "manager_heap_memory", lambda k: "ArcSight Manager Java heap"),
         ]
+        disable_rule_check_ids = {
+            "AlertEventID_TestAlarm": "testalarm", "AlertEventID_Func4": "disk", "AlertEventID_Func5": "ram",
+            "AlertEventID_Func6": "cpu", "AlertEventID_Func7": "password", "AlertEventID_Func8": "account",
+            "AlertEventID_Func9": "manager", "AlertEventID_Func10": "arcmc", "AlertEventID_Func11": "logger",
+            "AlertEventID_Func12": "license", "AlertEventID_Func13": "tls", "AlertEventID_Func14": "heap",
+        }
         for cfg_key, evid_key, evid_default, key_filter, label_func in global_disable_rules:
+            if not check_selected(disable_rule_check_ids[evid_key]):
+                continue
             if not get_cfg_bool(cfg_key, "true"):
                 handle_checks_disabled_by_filter(key_filter, get_cfg_val(evid_key, evid_default), label_func)
 
@@ -2420,14 +2598,14 @@ def main():
         if get_cfg_bool("UserCheckEnabled", "true"):
             active_users = set(u.strip() for u in get_cfg_val("MonitoredUsers", "").split(",") if u.strip())
             handle_checks_disabled_by_filter(
-                lambda k: k.startswith("user_") and k.endswith("_pwd_expire") and k[5:-11] not in active_users,
+                lambda k: check_selected("password") and k.startswith("user_") and k.endswith("_pwd_expire") and k[5:-11] not in active_users,
                 get_cfg_val("AlertEventID_Func7", "ARC027"), lambda k: f"User [{k[5:-11]}] password expiration")
             handle_checks_disabled_by_filter(
-                lambda k: k.startswith("user_") and k.endswith("_acct_expire") and k[5:-12] not in active_users,
+                lambda k: check_selected("account") and k.startswith("user_") and k.endswith("_acct_expire") and k[5:-12] not in active_users,
                 get_cfg_val("AlertEventID_Func8", "ARC028"), lambda k: f"User [{k[5:-12]}] account expiration")
 
         # --- Function 4: Disk Check ---
-        if get_cfg_bool("DiskCheckEnabled", "true"):
+        if check_selected("disk") and get_cfg_bool("DiskCheckEnabled", "true"):
             min_disk_free = float(get_cfg_val("DefaultMinDiskFreePercentThreshold", "10.0"))
             mount_points = ["/"]
             if os.path.exists("/opt"):
@@ -2458,7 +2636,7 @@ def main():
                     write_log(f"Could not check disk space for {mount}: {e}", level="WARN")
 
         # --- Function 5: RAM Check ---
-        if get_cfg_bool("RamCheckEnabled", "true"):
+        if check_selected("ram") and get_cfg_bool("RamCheckEnabled", "true"):
             max_ram_usage = float(get_cfg_val("MaxRamUsagePercentThreshold", "90.0"))
             used_ram_pct = get_ram_usage_percent()
             event_id = get_cfg_val("AlertEventID_Func5", "ARC025")
@@ -2478,7 +2656,7 @@ def main():
                 overall_has_errors = True
 
         # --- Function 6: CPU Check (Requires 2 consecutive high readings) ---
-        if get_cfg_bool("CpuCheckEnabled", "true"):
+        if check_selected("cpu") and get_cfg_bool("CpuCheckEnabled", "true"):
             max_cpu_usage = float(get_cfg_val("MaxCpuUsagePercentThreshold", "90.0"))
             cpu_load = get_cpu_usage_percent()
             event_id = get_cfg_val("AlertEventID_Func6", "ARC026")
@@ -2517,7 +2695,7 @@ def main():
                 overall_has_errors = True
 
         # --- Functions 7 & 8: User Expiration Checks ---
-        if get_cfg_bool("UserCheckEnabled", "true"):
+        if (check_selected("password") or check_selected("account")) and get_cfg_bool("UserCheckEnabled", "true"):
             raw_users = get_cfg_val("MonitoredUsers", "")
             monitored_users = [u.strip() for u in raw_users.split(",") if u.strip()]
 
@@ -2537,33 +2715,35 @@ def main():
                 is_pwd_alarm = (pwd_days is not None) and (pwd_days <= pwd_thresh_days)
                 pwd_status_txt = "Password never expires" if pwd_days is None else (f"Password expired {abs(pwd_days)} days ago" if pwd_days <= 0 else f"Password expires in {pwd_days} days")
 
-                handle_alert_state(
-                    monitor_key=f"user_{username}_pwd_expire",
-                    event_id=pwd_event_id,
-                    is_alarm=is_pwd_alarm,
-                    alarm_message=f"User [{username}] password expiration warning! {pwd_status_txt} (Threshold: {pwd_thresh_days} days).",
-                    clear_message=f"User [{username}] password status OK. {pwd_status_txt}.",
-                    configured_severity=pwd_severity
-                )
-                if is_pwd_alarm:
-                    overall_has_errors = True
+                if check_selected("password"):
+                    handle_alert_state(
+                        monitor_key=f"user_{username}_pwd_expire",
+                        event_id=pwd_event_id,
+                        is_alarm=is_pwd_alarm,
+                        alarm_message=f"User [{username}] password expiration warning! {pwd_status_txt} (Threshold: {pwd_thresh_days} days).",
+                        clear_message=f"User [{username}] password status OK. {pwd_status_txt}.",
+                        configured_severity=pwd_severity
+                    )
+                    if is_pwd_alarm:
+                        overall_has_errors = True
 
                 is_acct_alarm = (acct_days is not None) and (acct_days <= acct_thresh_days)
                 acct_status_txt = "Account never expires" if acct_days is None else (f"Account expired {abs(acct_days)} days ago" if acct_days <= 0 else f"Account expires in {acct_days} days")
 
-                handle_alert_state(
-                    monitor_key=f"user_{username}_acct_expire",
-                    event_id=acct_event_id,
-                    is_alarm=is_acct_alarm,
-                    alarm_message=f"User [{username}] account expiration warning! {acct_status_txt} (Threshold: {acct_thresh_days} days).",
-                    clear_message=f"User [{username}] account status OK. {acct_status_txt}.",
-                    configured_severity=acct_severity
-                )
-                if is_acct_alarm:
-                    overall_has_errors = True
+                if check_selected("account"):
+                    handle_alert_state(
+                        monitor_key=f"user_{username}_acct_expire",
+                        event_id=acct_event_id,
+                        is_alarm=is_acct_alarm,
+                        alarm_message=f"User [{username}] account expiration warning! {acct_status_txt} (Threshold: {acct_thresh_days} days).",
+                        clear_message=f"User [{username}] account status OK. {acct_status_txt}.",
+                        configured_severity=acct_severity
+                    )
+                    if is_acct_alarm:
+                        overall_has_errors = True
 
         # --- Function 9: ESM Manager Services Check ---
-        if is_manager_installed() and get_cfg_bool("ManagerCheckEnabled", "true"):
+        if check_selected("manager") and is_manager_installed() and get_cfg_bool("ManagerCheckEnabled", "true"):
             mgr_event_id = get_cfg_val("AlertEventID_Func9", "ARC029")
             mgr_severity = get_cfg_val("AlertSeverity_Func9", "WARN")
             mgr_ok, mgr_err_msg, line_count, non_matching = check_manager_services()
@@ -2584,7 +2764,7 @@ def main():
                 overall_has_errors = True
 
         # --- Function 10: ArcMC Services Check ---
-        if is_arcmc_installed() and get_cfg_bool("ArcMCCheckEnabled", "true"):
+        if check_selected("arcmc") and is_arcmc_installed() and get_cfg_bool("ArcMCCheckEnabled", "true"):
             arcmc_event_id = get_cfg_val("AlertEventID_Func10", "ARC030")
             arcmc_severity = get_cfg_val("AlertSeverity_Func10", "WARN")
             arcmc_ok, arcmc_err_msg, line_count, non_matching = check_arcmc_services()
@@ -2605,7 +2785,7 @@ def main():
                 overall_has_errors = True
 
         # --- Function 11: ArcSight Logger Services Check ---
-        if is_logger_installed() and get_cfg_bool("LoggerCheckEnabled", "true") and not is_manager_installed():
+        if check_selected("logger") and is_logger_installed() and get_cfg_bool("LoggerCheckEnabled", "true") and not is_manager_installed():
             logger_event_id = get_cfg_val("AlertEventID_Func11", "ARC031")
             logger_severity = get_cfg_val("AlertSeverity_Func11", "WARN")
             logger_ok, logger_err_msg, line_count, non_matching = check_logger_services()
@@ -2626,7 +2806,7 @@ def main():
                 overall_has_errors = True
 
         # --- Function 12: ESM Manager License EPS Check ---
-        if is_manager_installed() and get_cfg_bool("ManagerLicenseCheckEnabled", "true"):
+        if check_selected("license") and is_manager_installed() and get_cfg_bool("ManagerLicenseCheckEnabled", "true"):
             lic_event_id = get_cfg_val("AlertEventID_Func12", "ARC032")
             lic_severity = get_cfg_val("AlertSeverity_Func12", "WARN")
             found, limit_val, current_eps_val, status_str, log_ts, err_msg = check_manager_license()
@@ -2653,7 +2833,7 @@ def main():
                 overall_has_errors = True
 
         # --- Function 13: TLS Certificate Expiration Check ---
-        if get_cfg_bool("TlsCertCheckEnabled", "true"):
+        if check_selected("tls") and get_cfg_bool("TlsCertCheckEnabled", "true"):
             tls_thresh_days = int(get_cfg_val("TlsCertDaysThreshold", "30"))
             tls_event_id = get_cfg_val("AlertEventID_Func13", "ARC033")
             tls_severity = get_cfg_val("AlertSeverity_Func13", "WARN")
@@ -2690,7 +2870,7 @@ def main():
                     overall_has_errors = True
 
         # --- Function 14: ESM Manager Java Heap Memory Check ---
-        if is_manager_installed() and get_cfg_bool("ManagerHeapCheckEnabled", "true"):
+        if check_selected("heap") and is_manager_installed() and get_cfg_bool("ManagerHeapCheckEnabled", "true"):
             heap_event_id = get_cfg_val("AlertEventID_Func14", "ARC034")
             heap_severity = get_cfg_val("AlertSeverity_Func14", "WARN")
             min_heap_free_pct = float(get_cfg_val("ManagerMinHeapFreePercentThreshold", "10.0"))
@@ -2725,7 +2905,7 @@ def main():
         conn_mem_event_id = get_cfg_val("AlertEventID_Func15", "ARC035")
         conn_mem_severity = get_cfg_val("AlertSeverity_Func15", "WARN")
 
-        for path in target_paths:
+        for path in (target_paths if check_selected("memory") else []):
             connector_name = os.path.basename(path)
             mon_key = f"{connector_name}_memory"
             is_check_active = global_conn_mem_enabled and get_cfg_bool(f"{connector_name}.enabled", "true") and get_cfg_bool(f"{connector_name}.memory.enabled", "true")
@@ -2780,19 +2960,26 @@ def main():
             connector_name = os.path.basename(path)
             connector_enabled = get_cfg_bool(f"{connector_name}.enabled", "true")
 
-            f16_active = connector_enabled and global_f16_en and get_cfg_bool(f"{connector_name}.raw_events.enabled", "true")
-            f17_active = connector_enabled and global_f17_en and get_cfg_bool(f"{connector_name}.drop_count.enabled", "true")
-            f18_active = connector_enabled and global_f18_en and get_cfg_bool(f"{connector_name}.slc_rate.enabled", "true")
-            f19_active = connector_enabled and global_f19_en and get_cfg_bool(f"{connector_name}.status.enabled", "true")
+            sel16 = check_selected("raw_events")
+            sel17 = check_selected("drop_count")
+            sel18 = check_selected("slc_rate")
+            sel19 = check_selected("status")
+            if not (sel16 or sel17 or sel18 or sel19):
+                continue
+
+            f16_active = sel16 and connector_enabled and global_f16_en and get_cfg_bool(f"{connector_name}.raw_events.enabled", "true")
+            f17_active = sel17 and connector_enabled and global_f17_en and get_cfg_bool(f"{connector_name}.drop_count.enabled", "true")
+            f18_active = sel18 and connector_enabled and global_f18_en and get_cfg_bool(f"{connector_name}.slc_rate.enabled", "true")
+            f19_active = sel19 and connector_enabled and global_f19_en and get_cfg_bool(f"{connector_name}.status.enabled", "true")
 
             # Generate a one-time CLEAR for every sub-check that has been disabled since the last run
-            if not f16_active:
+            if sel16 and not f16_active:
                 handle_check_disabled(f"{connector_name}_raw_events", f16_evid, f"{connector_name}: raw event flow")
-            if not f17_active:
+            if sel17 and not f17_active:
                 handle_check_disabled(f"{connector_name}_drop_count", f17_evid, f"{connector_name}: drop count")
-            if not f18_active:
+            if sel18 and not f18_active:
                 handle_check_disabled(f"{connector_name}_slc_rate", f18_evid, f"{connector_name}: SLC event rate")
-            if not f19_active:
+            if sel19 and not f19_active:
                 handle_check_disabled(f"{connector_name}_dest_status", f19_evid, f"{connector_name}: receiver status")
 
             if not (f16_active or f17_active or f18_active or f19_active):

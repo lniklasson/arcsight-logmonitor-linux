@@ -66,10 +66,28 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `-SendTest` | Send a manual test alarm (cleared on the next `-Check`) |
 | `-ResetMonitoring` | Delete state and alert files |
 | `-ResetConfig` | Delete the configuration and run `-UpdateConfig` |
+| `--run-only <check>` | Run only the given check(s). Implies `-Check` |
+| `--exclude-check <check>` | Skip the given check(s), even if enabled, and run everything else. Implies `-Check` |
+| `--show-checks` | List the check ids for `--run-only` and `--exclude-check` |
 | `-ConnectorPath <path>` | Override the connector root directory |
 | `-Debug` | Print log output to the console, with colors |
 
 Run `python3 logmonitor.py -h` for the full help text.
+
+### Running selected checks
+
+`--run-only` and `--exclude-check` take a check id or a function number, comma separated or repeated. Run `--show-checks` for the full list. The AgentStats sub-checks can be selected one by one (for example `agentstats_sent`), and `agentstats` selects all of them.
+
+```bash
+python3 logmonitor.py --show-checks
+python3 logmonitor.py --run-only raw_events -Debug          # test a single check
+python3 logmonitor.py --run-only agentstats_sent,17 -Debug  # two checks
+python3 logmonitor.py -Check --exclude-check tls,cpu        # everything except TLS and CPU
+```
+
+- A check selected with `--run-only` must still be enabled in `logmonitor.properties`.
+- A skipped check keeps its current state. No ALARM, CLEAR or "check disabled" message is sent for it, and it continues from the same state on the next normal run.
+- The exit code only reflects the checks that ran.
 
 ## Configuration
 
