@@ -22,10 +22,22 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.22.0
+VERSION     : 3.23.0
 DATE        : 2026-11-30
 
 CHANGELOG   :
+  v3.23.0 (2026-11-30)
+    - Run lock: runs that write state or configuration take an exclusive lock
+      (logmonitor.lock next to the state file), so two runs started at the same time,
+      e.g. root with --run-only and a service user with -Check, can no longer overwrite
+      each other's state. A second run waits up to LockTimeoutSeconds (default 120) and
+      is otherwise skipped with exit code 3.
+    - File ownership: when run as root, files and directories created by the script
+      (state, alert log, script log incl. rotation, config, shared copies, lock file) are
+      given the owner in FileOwner (user or user:group), or the owner of the script
+      directory when FileOwner is empty. Existing root-owned files are repaired as well,
+      so a non-root user can keep running the script after root has run it.
+    - New settings: LockTimeoutSeconds, FileOwner.
   v3.22.0 (2026-11-30)
     - New option --run-only <CHECK> (-RunOnly): run only the given check(s). Implies -Check.
       The check must still be enabled in logmonitor.properties.
@@ -344,6 +356,16 @@ LOG FILE HANDLING (logmonitor.log):
   - Outbound Syslog CEF messages are also recorded directly in logmonitor.log with
     the log level [SYSLOG].
 
+RUNNING AS SEVERAL USERS (e.g. root and a service user):
+  - Runs that write state or configuration take an exclusive lock (logmonitor.lock
+    next to the state file). A second run waits up to LockTimeoutSeconds (default 120)
+    and is otherwise skipped with exit code 3.
+  - When run as root, files and directories created by the script are given the owner
+    in FileOwner (user or user:group), or the owner of the script directory when empty,
+    so the other user can keep writing to them. Root-owned files are repaired too.
+  - Example: root runs --run-only manager,license,heap and the service user runs
+    -Check --exclude-check manager,license,heap.
+
 ALERT FILE HANDLING (arcsightalerts.log):
   - Stateful alerts (ALARM and CLEAR state transitions) are logged to:
     /opt/alertlogs/arcsightalerts.log (configurable via AlertLogPath).
@@ -453,6 +475,125 @@ def get_cfg_bool(key, default_val):
     val = get_cfg_val(key, default_val).lower()
     return val in ["true", "1", "yes"]
 
+# ----------------------------------------------------------------------
+# File Ownership & Run Lock
+# (safe use when the script is run by several OS users, e.g. root and a service user)
+# ----------------------------------------------------------------------
+_file_owner_cache = None
+_run_lock_handle = None
+
+def get_target_file_owner():
+    """
+    When the script runs as root, files and directories it creates get this owner, so that
+    a non-root user running the script afterwards can still write to them.
+    FileOwner in logmonitor.properties (user or user:group) decides the owner; when empty,
+    the owner of the script directory is used. Returns (uid, gid), or None when nothing
+    should be changed (not running as root, or the target owner is root itself).
+    """
+    global _file_owner_cache
+    if _file_owner_cache is None:
+        owner = ()
+        try:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                cfg_owner = get_cfg_val("FileOwner", "").strip()
+                if cfg_owner:
+                    import pwd
+                    import grp
+                    user_name, _, group_name = cfg_owner.partition(":")
+                    pw_entry = pwd.getpwnam(user_name)
+                    uid, gid = pw_entry.pw_uid, pw_entry.pw_gid
+                    if group_name:
+                        gid = grp.getgrnam(group_name).gr_gid
+                else:
+                    st = os.stat(SCRIPT_DIR)
+                    uid, gid = st.st_uid, st.st_gid
+                if uid != 0:
+                    owner = (uid, gid)
+        except (OSError, KeyError):
+            owner = ()
+        _file_owner_cache = owner
+    return _file_owner_cache or None
+
+def fix_owner(file_path):
+    """Hands a root-owned file or directory to the target owner when running as root. Never raises."""
+    owner = get_target_file_owner()
+    if not owner:
+        return
+    try:
+        if os.stat(file_path).st_uid == 0:
+            os.chown(file_path, owner[0], owner[1])
+    except OSError:
+        pass  # e.g. a shared NFS path with root_squash
+
+def make_dirs(dir_path):
+    """Creates dir_path like os.makedirs with exist_ok, and hands newly created directories to the target owner."""
+    dir_path = os.path.abspath(dir_path)
+    missing = []
+    current = dir_path
+    while current and not os.path.exists(current):
+        missing.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    os.makedirs(dir_path, exist_ok=True)
+    for created in reversed(missing):
+        fix_owner(created)
+
+def acquire_run_lock():
+    """
+    Takes an exclusive lock (logmonitor.lock next to the state file) so that two runs never
+    read and write the state file at the same time, e.g. a root cron job with --run-only and
+    a service user's normal run starting in the same minute. Waits up to LockTimeoutSeconds
+    (default 120) for another run to finish. Returns False if the lock could not be taken in
+    time; True when the lock is held or locking is not available. The lock is released
+    automatically when the process exits.
+    """
+    global _run_lock_handle
+    try:
+        import fcntl
+    except ImportError:
+        return True
+
+    state_file_path = get_cfg_val("StateFilePath", "/opt/alertlogs/scripts/logmonitor/monitor_state.json")
+    lock_path = os.path.join(os.path.dirname(state_file_path), "logmonitor.lock")
+    try:
+        timeout = float(get_cfg_val("LockTimeoutSeconds", "120"))
+    except ValueError:
+        timeout = 120.0
+
+    try:
+        make_dirs(os.path.dirname(lock_path))
+        try:
+            handle = open(lock_path, "a")
+        except PermissionError:
+            handle = open(lock_path, "r")
+        fix_owner(lock_path)
+    except OSError as e:
+        write_log(f"Could not open lock file '{lock_path}': {e}. Continuing without lock.", level="WARN")
+        return True
+
+    deadline = time.time() + timeout
+    waiting_logged = False
+    while True:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() >= deadline:
+                handle.close()
+                write_log(f"Another logmonitor run has held the lock '{lock_path}' for more than {timeout:.0f}s. Skipping this run.", level="WARN")
+                return False
+            if not waiting_logged:
+                write_log(f"Another logmonitor run is active. Waiting for lock '{lock_path}' (max {timeout:.0f}s)...")
+                waiting_logged = True
+            time.sleep(1)
+
+    if waiting_logged:
+        write_log("Lock acquired, continuing.")
+    _run_lock_handle = handle
+    return True
+
 def sync_config_from_shared_if_flagged():
     sys_hostname = socket.gethostname()
     shared_dir_path = get_cfg_val("SharedLogMonitorPath", DEFAULT_SHARED_PATH)
@@ -465,6 +606,7 @@ def sync_config_from_shared_if_flagged():
         if os.path.exists(shared_config_path):
             try:
                 shutil.copy2(shared_config_path, CONFIG_FILE)
+                fix_owner(CONFIG_FILE)
                 write_log(f"Successfully copied central config '{shared_config_path}' to local '{CONFIG_FILE}'")
                 load_config()
             except Exception as e:
@@ -485,16 +627,18 @@ def sync_config_to_shared():
 
     if os.path.exists(CONFIG_FILE):
         try:
-            os.makedirs(shared_dir_path, exist_ok=True)
+            make_dirs(shared_dir_path)
             shutil.copy2(CONFIG_FILE, shared_config_path)
+            fix_owner(shared_config_path)
             write_log(f"Synced config file to shared path: {shared_config_path}", level="DEBUG")
         except Exception as e:
             write_log(f"Failed to copy config file to shared path '{shared_config_path}': {e}", level="WARN")
 
     try:
-        os.makedirs(CENTRAL_SCRIPTS_PATH, exist_ok=True)
+        make_dirs(CENTRAL_SCRIPTS_PATH)
         dest_scripts_path = os.path.join(CENTRAL_SCRIPTS_PATH, f"logmonitor_{sys_hostname}.properties")
         shutil.copy2(CONFIG_FILE, dest_scripts_path)
+        fix_owner(dest_scripts_path)
         write_log(f"Copied config to central scripts path: {dest_scripts_path}", level="DEBUG")
     except Exception as e:
         write_log(f"Failed to copy config file to '{CENTRAL_SCRIPTS_PATH}': {e}", level="WARN")
@@ -506,7 +650,7 @@ def write_log(message, level="INFO"):
     script_log_path = get_cfg_val("ScriptLogPath", DEFAULT_SCRIPT_LOG_PATH)
     max_log_bytes = int(get_cfg_val("MaxScriptLogSizeBytes", "104857600"))
 
-    os.makedirs(os.path.dirname(script_log_path), exist_ok=True)
+    make_dirs(os.path.dirname(script_log_path))
 
     if os.path.exists(script_log_path) and os.path.getsize(script_log_path) > max_log_bytes:
         rotate_path = script_log_path + ".1"
@@ -543,6 +687,7 @@ def write_log(message, level="INFO"):
 
     with open(script_log_path, "a", encoding="utf-8") as f:
         f.write(log_line + "\n")
+    fix_owner(script_log_path)
 
 previous_state = {}
 current_state = {}
@@ -568,17 +713,19 @@ def save_state():
     sys_hostname = socket.gethostname()
     shared_file_path = os.path.join(shared_dir_path, f"monitor_state_{sys_hostname}.json")
 
-    os.makedirs(os.path.dirname(state_file_path), exist_ok=True)
+    make_dirs(os.path.dirname(state_file_path))
     try:
         with open(state_file_path, "w", encoding="utf-8") as f:
             json.dump(current_state, f, indent=4)
+        fix_owner(state_file_path)
     except Exception as e:
         write_log(f"Failed to save local state file: {e}", level="WARN")
 
     try:
-        os.makedirs(shared_dir_path, exist_ok=True)
+        make_dirs(shared_dir_path)
         with open(shared_file_path, "w", encoding="utf-8") as f:
             json.dump(current_state, f, indent=4)
+        fix_owner(shared_file_path)
         write_log(f"Synced state file to shared path: {shared_file_path}", level="DEBUG")
     except Exception as e:
         write_log(f"Failed to copy state file to shared path '{shared_file_path}': {e}", level="WARN")
@@ -833,6 +980,8 @@ def build_default_config_map(target_paths, connector_path_arg):
         "ScriptLogPath": DEFAULT_SCRIPT_LOG_PATH,
         "MaxScriptLogSizeBytes": "104857600",
         "StateFilePath": "/opt/alertlogs/scripts/logmonitor/monitor_state.json",
+        "LockTimeoutSeconds": "120",
+        "FileOwner": "",
         "PatternSearchEnabled": "true",
         "PatternString": "[ERROR],[FATAL]",
         "PatternThresholdCount": "100",
@@ -973,10 +1122,11 @@ def send_syslog_cef_tcp(message, status_type, configured_sev_str, active_state_k
 
 def handle_alert_state(monitor_key, event_id, is_alarm, alarm_message, clear_message, configured_severity="WARN"):
     alert_log_path = get_cfg_val("AlertLogPath", "/opt/alertlogs/arcsightalerts.log")
-    os.makedirs(os.path.dirname(alert_log_path), exist_ok=True)
+    make_dirs(os.path.dirname(alert_log_path))
 
     if not os.path.exists(alert_log_path):
         open(alert_log_path, "a").close()
+    fix_owner(alert_log_path)
 
     was_in_alarm = False
     saved_state_key = None
@@ -1075,10 +1225,11 @@ def handle_check_disabled(monitor_key, event_id, label):
     current_state[monitor_key] = entry
 
     alert_log_path = get_cfg_val("AlertLogPath", "/opt/alertlogs/arcsightalerts.log")
-    os.makedirs(os.path.dirname(alert_log_path), exist_ok=True)
+    make_dirs(os.path.dirname(alert_log_path))
     log_timestamp = datetime.now().strftime("%m %d %y %H:%M:%S")
     with open(alert_log_path, "a", encoding="utf-8") as f:
         f.write(f"{log_timestamp} CLEAR|{state_key}|{event_id}|{clear_msg}\n")
+    fix_owner(alert_log_path)
 
     write_log(f"CLEAR GENERATED (Check disabled): [{event_id}] (StateKey: {state_key}) {clear_msg}", level="CLEAR")
     send_syslog_cef_tcp(clear_msg, "CLEAR", "CLEAR", state_key, event_id)
@@ -1566,6 +1717,11 @@ def main():
 
     load_config()
 
+    # Serialize runs that read/write state or config (e.g. root --run-only and a service user's -Check)
+    if args.check or args.send_test or args.update_config or args.reset_monitoring or args.reset_config:
+        if not acquire_run_lock():
+            sys.exit(3)
+
     if args.reset_config:
         write_log("Executing -ResetConfig: Deleting local and central configuration files...")
         shared_dir_path = get_cfg_val("SharedLogMonitorPath", DEFAULT_SHARED_PATH)
@@ -1949,6 +2105,12 @@ def main():
             "# State Management File",
             f"StateFilePath={process_cfg_setting('StateFilePath', '/opt/alertlogs/scripts/logmonitor/monitor_state.json')}",
             "",
+            "# Run lock & file ownership (when the script is run by several OS users, e.g. root and a service user)",
+            "# LockTimeoutSeconds: max seconds to wait for another running instance; after that the run is skipped (exit code 3)",
+            "# FileOwner: owner (user or user:group) of files created when running as root. Empty = owner of the script directory",
+            f"LockTimeoutSeconds={process_cfg_setting('LockTimeoutSeconds', '120')}",
+            f"FileOwner={process_cfg_setting('FileOwner', '')}",
+            "",
             "# Function 1 Configuration: String Pattern Occurrence Threshold",
             f"PatternSearchEnabled={process_cfg_setting('PatternSearchEnabled', 'true')}",
             f"PatternString={process_cfg_setting('PatternString', '[ERROR],[FATAL]')}",
@@ -2092,6 +2254,7 @@ def main():
 
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(config_lines) + "\n")
+        fix_owner(CONFIG_FILE)
 
         write_log(f"Configuration successfully saved to: {CONFIG_FILE}")
         load_config()

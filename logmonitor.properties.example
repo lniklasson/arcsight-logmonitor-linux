@@ -102,6 +102,12 @@ MaxScriptLogSizeBytes=104857600
 # State Management File
 StateFilePath=/opt/alertlogs/scripts/logmonitor/monitor_state.json
 
+# Run lock & file ownership (when the script is run by several OS users, e.g. root and a service user)
+# LockTimeoutSeconds: max seconds to wait for another running instance; after that the run is skipped (exit code 3)
+# FileOwner: owner (user or user:group) of files created when running as root. Empty = owner of the script directory
+LockTimeoutSeconds=120
+FileOwner=
+
 # Function 1 Configuration: String Pattern Occurrence Threshold
 PatternSearchEnabled=true
 PatternString=[ERROR],[FATAL]

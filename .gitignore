@@ -9,3 +9,4 @@ monitor_state*.json
 # Python
 __pycache__/
 *.pyc
+*.lock

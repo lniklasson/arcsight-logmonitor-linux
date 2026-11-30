@@ -53,7 +53,7 @@ Example cron entry:
 */5 * * * * /usr/bin/python3 /opt/alertlogs/scripts/logmonitor/logmonitor.py -Check >/dev/null 2>&1
 ```
 
-Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alarm, `1` = configuration error.
+Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alarm, `1` = configuration error, `3` = skipped because another run held the lock for longer than `LockTimeoutSeconds`.
 
 ## Usage
 
@@ -89,6 +89,22 @@ python3 logmonitor.py -Check --exclude-check tls,cpu        # everything except 
 - A skipped check keeps its current state. No ALARM, CLEAR or "check disabled" message is sent for it, and it continues from the same state on the next normal run.
 - The exit code only reflects the checks that ran.
 
+### Running as several users
+
+Some checks may need root (for example the ArcSight init scripts), while you may prefer to run the rest as a service user. Split the checks with the same list on both sides:
+
+```bash
+# root
+python3 logmonitor.py --run-only manager,license,heap
+# service user
+python3 logmonitor.py -Check --exclude-check manager,license,heap
+```
+
+This is safe because:
+
+- **Run lock**: every run that writes state or configuration takes an exclusive lock (`logmonitor.lock` next to the state file). A run that starts while another is active waits up to `LockTimeoutSeconds` (default 120) and is otherwise skipped with exit code `3`, so the two runs never overwrite each other's state.
+- **File ownership**: when running as root, files and directories the script creates are given the owner in `FileOwner` (`user` or `user:group`), or the owner of the script directory if `FileOwner` is empty. Root-owned files left by earlier runs are repaired as well. Install the script in a directory owned by the service user, or set `FileOwner`.
+
 ## Configuration
 
 `-UpdateConfig` writes `logmonitor.properties` in the same directory as the script. A complete example with all settings and two connectors is available in [`logmonitor.properties.example`](logmonitor.properties.example). You can copy it to `logmonitor.properties` as a starting point and then run `-UpdateConfig`, which adds your own connectors and keeps your values.
@@ -106,6 +122,8 @@ Settings you will usually want to look at:
 | `MonitoredUsers` | *(empty)* | Comma separated local accounts for checks 7–8 |
 | `MaxLogEntryAgeMinutes` | `17` | Older log values are not evaluated |
 | `RawEventLookbackMinutes` | `15` | Window for the raw event flow check |
+| `LockTimeoutSeconds` | `120` | Max wait for another running instance before the run is skipped |
+| `FileOwner` | *(empty)* | Owner of files created when running as root. Empty = owner of the script directory |
 | `AlertEventID_*` / `AlertSeverity_*` | `ARC021`–`ARC045` / `WARN` | Event ID and severity per check |
 
 Per connector settings use the connector directory name as prefix, for example:
