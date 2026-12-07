@@ -76,7 +76,19 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `-ConnectorPath <path>` | Override the connector root directory |
 | `-Debug` | Print log output to the console, with colors |
 
-Run `python3 logmonitor.py -h` for the full help text.
+Run `python3 logmonitor.py -h` for the full help text, which ends with many examples.
+
+Common commands:
+
+```bash
+python3 logmonitor.py -UpdateConfig -Debug                   # create/update logmonitor.properties
+python3 logmonitor.py -CheckConfig -NonDefault               # settings that differ from the defaults
+python3 logmonitor.py -Check --copy-to-shared                # normal run (cron), publish state
+python3 logmonitor.py -Status -Local -Alert -Message -Debug  # active alarms with the log lines behind them
+python3 logmonitor.py --run-only-check myconn.eps -Debug     # run exactly one check and show its evidence
+python3 logmonitor.py -Check --exclude-check tls,cpu         # everything except TLS and CPU
+python3 logmonitor.py -SendTest -Debug                       # manual test alarm
+```
 
 ### Running selected checks
 
@@ -134,6 +146,23 @@ $ python3 logmonitor.py --run-only-check myconn.memory.enabled -Debug
 ```
 
 The check must still be enabled in `logmonitor.properties`; if a setting stops it, a warning names that setting. Like `--run-only`, all other checks are skipped and keep their state.
+
+### Evidence in `-Status -Debug`
+
+Every run stores, for each check, when it was evaluated and the evidence it used: the log file, line number and log line(s), or a note such as the modification time of `agent.log`. This also happens without `-Debug`, so the evidence behind an alarm raised by cron is available afterwards:
+
+```text
+$ python3 logmonitor.py -Status -Local -Alert -Message -Debug
+Host: [host1] | Check: [connector1.pattern] | Status: [ALARM] | Setting: connector1.pattern.enabled | StateKey: 2026...
+  Message: connector1: pattern threshold exceeded! Total matches: 4 ...
+  Evaluated: 2026-12-07 10:07:29
+  Evidence: 4 log line(s) used
+    /opt/arcsight/connectors/connector1/current/logs/agent.log.1:21 | [2026-12-07 09:55:29,3][ERROR][...] Connection refused to receiver
+    /opt/arcsight/connectors/connector1/current/logs/agent.log:10 | [2026-12-07 09:59:29,3][ERROR][...] Connection refused to receiver
+    ...
+```
+
+At most 10 lines are stored per check (the first and last five). Checks that do not read a log file, such as the disk check, show only the evaluation time; their values are in the message.
 
 ### Running as several users
 

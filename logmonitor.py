@@ -22,10 +22,19 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.26.0
+VERSION     : 3.27.0
 DATE        : 2026-12-07
 
 CHANGELOG   :
+  v3.27.0 (2026-12-07)
+    - The evidence of every check (log file, line number and log line(s) used, or a note
+      such as a file modification time) and the time of evaluation are now stored in the
+      state, also for runs without -Debug.
+    - -Status -Debug shows the stored evidence below each check, e.g.
+      -Status -Local -Alert -Message -Debug shows the log lines behind every active alarm.
+    - File and line numbers are found without a per-line index, so collecting the
+      evidence on every run costs almost nothing.
+    - Many more examples in -h.
   v3.26.0 (2026-12-07)
     - Check names now match logmonitor.properties: <connector>.<check> such as
       myconn.eps (setting myconn.eps.enabled), myconn.agentstats.sent, and for host
@@ -140,6 +149,8 @@ import ssl
 import argparse
 import subprocess
 import shutil
+import array
+import bisect
 from datetime import datetime, timedelta
 
 # Global flag for console outputs (Debug)
@@ -612,6 +623,10 @@ PARAMETERS:
   -Message / --message
       Optional flag used with -Status. Displays the latest message for both ALARM and CLEAR.
 
+  -Debug together with -Status
+      Also shows when each check was last evaluated and the evidence it used: the log
+      file, line number and log line(s), or a note such as a file modification time.
+
   --run-only <CHECK>   (alias -RunOnly)
       Run only the given check(s). Implies -Check. The check must still be enabled
       in logmonitor.properties. All other checks are skipped and keep their state.
@@ -699,16 +714,47 @@ CENTRAL CONFIG SYNC (FLAG FILE):
      This works with or without --copy-to-shared (it only reads from the shared path).
 
 EXAMPLES:
-  python3 logmonitor.py -UpdateConfig -Debug
-  python3 logmonitor.py -SendTest -Debug
-  python3 logmonitor.py -CheckConfig
-  python3 logmonitor.py -CheckConfig -Global -NonDefault
-  python3 logmonitor.py -Check
-  python3 logmonitor.py --show-checks
-  python3 logmonitor.py --run-only raw_events -Debug
-  python3 logmonitor.py -Check --exclude-check tls,cpu
-  python3 logmonitor.py -ResetMonitoring -Debug
-  python3 logmonitor.py -Status -Local -Message
+  Setup and configuration
+    python3 logmonitor.py -UpdateConfig -Debug                  # create/update logmonitor.properties
+    python3 logmonitor.py -UpdateConfig --copy-to-shared        # ...and publish it to the shared paths
+    python3 logmonitor.py -CheckConfig                          # all settings, green = default
+    python3 logmonitor.py -CheckConfig -NonDefault              # only changed settings
+    python3 logmonitor.py -CheckConfig -Global -NonDefault      # changed settings on all hosts
+    python3 logmonitor.py -ResetConfig -Debug                   # recreate the configuration
+
+  Normal monitoring (cron)
+    python3 logmonitor.py -Check                                # all enabled checks
+    python3 logmonitor.py -Check --copy-to-shared               # ...and publish config + state
+    python3 logmonitor.py -Check -Debug                         # print log, results and evidence
+
+  Status
+    python3 logmonitor.py -Status                               # all checks on all hosts
+    python3 logmonitor.py -Status -Local                        # this host only
+    python3 logmonitor.py -Status -Local -Alert                 # active alarms on this host
+    python3 logmonitor.py -Status -Local -Alert -Message        # ...with the latest message
+    python3 logmonitor.py -Status -Local -Alert -Message -Debug # ...and the log lines behind it
+    python3 logmonitor.py -Status -Alert -Message               # active alarms on all hosts
+
+  Run one check or a few
+    python3 logmonitor.py --show-checks                         # check types and their ids
+    python3 logmonitor.py --run-only-check myconn.eps -Debug    # exactly one check, name from -Status
+    python3 logmonitor.py --run-only myconn.eps.enabled -Debug  # same, setting key from -CheckConfig
+    python3 logmonitor.py --run-only-check myconn.agentstats.sent -Debug
+    python3 logmonitor.py --run-only-check myconn.enabled -Debug  # all checks for one connector
+    python3 logmonitor.py --run-only-check DiskCheck.root       # one disk
+    python3 logmonitor.py --run-only-check UserCheck.user1.password
+    python3 logmonitor.py --run-only raw_events -Debug          # one check type, all connectors
+    python3 logmonitor.py --run-only 16,17 -Debug               # check types by function number
+    python3 logmonitor.py -Check --exclude-check tls,cpu        # everything except TLS and CPU
+
+  Root and a service user (same check list on both sides)
+    python3 logmonitor.py --run-only manager,license,heap                  # as root
+    python3 logmonitor.py -Check --exclude-check manager,license,heap      # as service user
+
+  Test alarm and reset
+    python3 logmonitor.py -SendTest -Debug                      # manual test alarm
+    python3 logmonitor.py -ResetMonitoring -Debug               # delete state and alert files
+    python3 logmonitor.py -ResetMonitoring -Check               # ...and start monitoring again
 ======================================================================
 """)
 
@@ -1094,7 +1140,7 @@ def save_state():
     except Exception as e:
         write_log(f"Failed to copy state file to shared path '{shared_file_path}': {e}", level="WARN")
 
-def show_status(alerts_only=False, local_only=False, show_message=False):
+def show_status(alerts_only=False, local_only=False, show_message=False, show_evidence=False):
     load_config()
     shared_dir_path = get_cfg_val("SharedLogMonitorPath", DEFAULT_SHARED_PATH)
     current_hostname = socket.gethostname()
@@ -1169,6 +1215,24 @@ def show_status(alerts_only=False, local_only=False, show_message=False):
                 if show_message and last_msg:
                     output_line += f"\n  Message: {last_msg}"
 
+                if show_evidence and isinstance(val, dict):
+                    evidence = val.get("evidence") or {}
+                    if evidence.get("evaluated"):
+                        output_line += f"\n  Evaluated: {evidence['evaluated']}"
+                    if evidence.get("note"):
+                        output_line += f"\n  Evidence: {evidence['note']}"
+                    total = evidence.get("total_lines", 0)
+                    ev_lines = evidence.get("lines") or []
+                    if total:
+                        output_line += f"\n  Evidence: {total} log line(s) used" + (f", first and last {len(ev_lines) // 2} shown" if total > len(ev_lines) else "")
+                    for idx, ev in enumerate(ev_lines):
+                        if total > len(ev_lines) and idx == len(ev_lines) // 2:
+                            output_line += f"\n    ... {total - len(ev_lines)} line(s) not shown ..."
+                        where = f"{ev.get('file')}:{ev.get('line_no')}" if ev.get("file") else "unknown file"
+                        output_line += f"\n    {where} | {ev.get('line', '')}"
+                    if not evidence and not val.get("disabled"):
+                        output_line += "\n  Evidence: not recorded (check last evaluated by a version before v3.27.0)"
+
                 print(f"{color_prefix}{output_line}{COLOR_RESET}")
 
         except Exception as e:
@@ -1192,6 +1256,7 @@ def generate_state_key():
 # ----------------------------------------------------------------------
 LOG_TS_PATTERN = re.compile(r"^\[(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _log_entries_cache = {}
+_log_entries_meta = []
 
 def read_log_entries(file_paths):
     """
@@ -1220,17 +1285,22 @@ def read_log_entries(file_paths):
     if cache_key in _log_entries_cache:
         return _log_entries_cache[cache_key]
 
-    # Read the oldest file first so that the sequence number grows with file age order
-    # (agent.log.1 is older than agent.log). The sort below is by timestamp anyway.
+    # Read the oldest file first (agent.log.1 before agent.log). Every physical line gets a
+    # running number (seq), which is used as tie-breaker for equal timestamps and to find the
+    # file and line number of any line later on (locate_log_line), without a per-line index.
     ordered = sorted(existing, key=lambda p: os.path.getmtime(p))
 
     entries = []
-    seq = 0
+    file_starts = []
+    seq_base = 0
     for fpath in ordered:
+        file_starts.append((seq_base, fpath))
+        line_count = 0
         try:
             with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                 current_dt = None
                 for line_no, line in enumerate(f, 1):
+                    line_count = line_no
                     m = LOG_TS_PATTERN.match(line)
                     if m:
                         try:
@@ -1242,17 +1312,34 @@ def read_log_entries(file_paths):
                         has_ts = False
                     if current_dt is None:
                         continue
-                    entries.append((current_dt, seq, has_ts, line.rstrip("\r\n")))
-                    if IS_DEBUG_MODE:
-                        _log_line_source[(current_dt, line.rstrip("\r\n"))] = (fpath, line_no)
-                    seq += 1
+                    entries.append((current_dt, seq_base + line_no - 1, has_ts, line.rstrip("\r\n")))
         except Exception as e:
             write_log(f"Error reading log file {fpath}: {e}", level="WARN")
+        seq_base += line_count
 
     entries.sort(key=lambda x: (x[0], x[1]), reverse=True)
     result = [(dt, has_ts, line) for dt, _, has_ts, line in entries]
+    seqs = array.array("q", (seq for _, seq, _, _ in entries))
+    neg_ts = array.array("d", (-dt.timestamp() for dt, _, _, _ in entries))
     _log_entries_cache[cache_key] = result
+    _log_entries_meta.append((result, seqs, neg_ts, file_starts))
     return result
+
+def locate_log_line(dt, line):
+    """Returns (file path, line number) of a line returned by read_log_entries(), or None."""
+    if dt is None or line is None:
+        return None
+    key = -dt.timestamp()
+    for result, seqs, neg_ts, file_starts in _log_entries_meta:
+        i = bisect.bisect_left(neg_ts, key)
+        while i < len(result) and neg_ts[i] == key:
+            if result[i][2] is line or result[i][2] == line:
+                seq = seqs[i]
+                starts = [start for start, _ in file_starts]
+                start, fpath = file_starts[bisect.bisect_right(starts, seq) - 1]
+                return fpath, seq - start + 1
+            i += 1
+    return None
 
 def find_latest_log_line(file_paths, predicate):
     """
@@ -1268,12 +1355,14 @@ def find_latest_log_line(file_paths, predicate):
 # ----------------------------------------------------------------------
 # Debug evidence (-Debug): which log file and log line a check used
 # ----------------------------------------------------------------------
-_log_line_source = {}
 _evidence = {}
+_check_evidence = {}
+EVIDENCE_MAX_LINES = 10
+EVIDENCE_MAX_LINE_LENGTH = 500
 
 def record_evidence(scope, dt, line):
-    """Remembers a log line used by a check (only with -Debug)."""
-    if IS_DEBUG_MODE and dt is not None and line is not None:
+    """Remembers a log line used by a check."""
+    if dt is not None and line is not None:
         _evidence.setdefault(scope, []).append((dt, line))
 
 def pop_evidence(scope):
@@ -1282,11 +1371,34 @@ def pop_evidence(scope):
     return items
 
 def describe_log_line(dt, line):
-    source = _log_line_source.get((dt, line))
+    source = locate_log_line(dt, line)
     return f"{source[0]}:{source[1]}" if source else "unknown file"
 
-def debug_log_lines(label, items, empty_text="no log line used", max_lines=10):
-    """With -Debug: prints the log file, line number and text of the lines a check used."""
+def _shown_evidence(items, max_lines=EVIDENCE_MAX_LINES):
+    """The first and last half of the lines, with None marking the lines left out."""
+    half = max_lines // 2
+    return items if len(items) <= max_lines else items[:half] + [None] + items[-half:]
+
+def set_check_evidence(check_names, items=None, note=None):
+    """Stores the evidence (log lines and/or a note) for one or more check names; saved in the state."""
+    lines = []
+    for item in _shown_evidence(items or []):
+        if item is None:
+            continue
+        dt, line = item
+        source = locate_log_line(dt, line)
+        lines.append({"file": source[0] if source else None, "line_no": source[1] if source else None,
+                      "line": line.strip()[:EVIDENCE_MAX_LINE_LENGTH]})
+    evidence = {"total_lines": len(items or []), "lines": lines}
+    if note:
+        evidence["note"] = note
+    for name in ([check_names] if isinstance(check_names, str) else check_names):
+        _check_evidence[name] = evidence
+
+def debug_log_lines(label, items, empty_text="no log line used", max_lines=EVIDENCE_MAX_LINES, check_names=None):
+    """Stores the log lines a check used for its state entry and, with -Debug, prints file, line number and text."""
+    if check_names:
+        set_check_evidence(check_names, items, None if items else empty_text)
     if not IS_DEBUG_MODE:
         return
     if not items:
@@ -1294,17 +1406,21 @@ def debug_log_lines(label, items, empty_text="no log line used", max_lines=10):
         return
     if len(items) > 1:
         write_log(f"{label}: {len(items)} log line(s) used", level="EVIDENCE")
-    half = max_lines // 2
-    shown = items if len(items) <= max_lines else items[:half] + [None] + items[-half:]
-    for item in shown:
+    for item in _shown_evidence(items, max_lines):
         if item is None:
-            write_log(f"{label}:   ... {len(items) - 2 * half} line(s) not shown ...", level="EVIDENCE")
+            write_log(f"{label}:   ... {len(items) - 2 * (max_lines // 2)} line(s) not shown ...", level="EVIDENCE")
             continue
         dt, line = item
         write_log(f"{label}: {describe_log_line(dt, line)} | {line.strip()}", level="EVIDENCE")
 
-def debug_log_line(label, dt, line, empty_text="no log line used"):
-    debug_log_lines(label, [(dt, line)] if line is not None else [], empty_text)
+def debug_log_line(label, dt, line, empty_text="no log line used", check_names=None):
+    debug_log_lines(label, [(dt, line)] if line is not None else [], empty_text, check_names=check_names)
+
+def debug_check_note(label, text, check_names):
+    """Evidence that is not a log line (e.g. a file modification time)."""
+    set_check_evidence(check_names, [], text)
+    if IS_DEBUG_MODE:
+        write_log(f"{label}: {text}", level="EVIDENCE")
 
 def get_log_entry_age_minutes(dt):
     """Returns the age in minutes of a log timestamp (datetime) relative to now."""
@@ -1571,6 +1687,9 @@ def handle_alert_state(monitor_key, event_id, is_alarm, alarm_message, clear_mes
     existing_entry["isAlarm"] = is_alarm
     existing_entry["stateKey"] = state_key
     existing_entry["lastMessage"] = active_msg
+    evidence = dict(_check_evidence.pop(monitor_key, {}))
+    evidence["evaluated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    existing_entry["evidence"] = evidence
     # The check is being evaluated again -> it is (no longer) disabled
     if existing_entry.pop("disabled", None):
         write_log(f"Check {monitor_key} has been re-enabled in configuration.")
@@ -1636,6 +1755,7 @@ def handle_check_disabled(monitor_key, event_id, label):
     entry["stateKey"] = state_key
     entry["lastMessage"] = clear_msg
     entry["disabled"] = True
+    entry.pop("evidence", None)
     current_state[monitor_key] = entry
 
     alert_log_path = get_cfg_val("AlertLogPath", "/opt/alertlogs/arcsightalerts.log")
@@ -2147,7 +2267,7 @@ def main():
         sys.exit(1)
 
     if args.status:
-        show_status(alerts_only=args.alert, local_only=args.local, show_message=args.message)
+        show_status(alerts_only=args.alert, local_only=args.local, show_message=args.message, show_evidence=args.debug)
         sys.exit(0)
 
     load_config()
@@ -2861,7 +2981,8 @@ def main():
             if sub_missing_en or sub_cache_en or sub_threads_en or sub_throughput_en:
                 debug_log_line(f"Connector [{connector_name}] agentstats (missing/cache/threads/throughput)",
                                stats.get("dt") if stats else None, stats.get("line") if stats else None,
-                               empty_text="no [logStatus] line with ET/HT (ET=Down excluded) between 2 and 17 min ago in agent.log/agent.log.1")
+                               empty_text="no [logStatus] line with ET/HT (ET=Down excluded) between 2 and 17 min ago in agent.log/agent.log.1",
+                               check_names=[key_missing, key_cache, key_threads, key_t])
 
             if sub_missing_en:
                 if not stats:
@@ -2949,7 +3070,7 @@ def main():
 
                 s_samples = get_sent_event_samples_in_window(path, 17, 2)
                 debug_log_lines(f"Connector [{connector_name}] agentstats sent (S)", pop_evidence((path, "agentstats_sent")),
-                                empty_text="no [logStatus] line with S= between 2 and 17 min ago in agent.log/agent.log.1")
+                                empty_text="no [logStatus] line with S= between 2 and 17 min ago in agent.log/agent.log.1", check_names=key_sent)
 
                 if len(s_samples) < 2:
                     write_log(f"Connector [{conn_name_val}]: only {len(s_samples)} sent event (S) sample(s) in window 2-17 min ago. Skipping sent events evaluation.", level="DEBUG")
@@ -3047,7 +3168,7 @@ def main():
 
             is_pattern_alarm = total_match_count >= pattern_thresh
             debug_log_lines(f"{connector_name} pattern", pop_evidence((path, "pattern")),
-                            empty_text=f"no line matching {pattern_list} in the last {lookback_min} min of agent.log/agent.log.1")
+                            empty_text=f"no line matching {pattern_list} in the last {lookback_min} min of agent.log/agent.log.1", check_names=mon_key)
             ts_str = f" (Log time: {latest_log_ts})"
 
             details_str = ", ".join([f"'{p}': {pattern_counts[p]}" for p in pattern_list])
@@ -3116,7 +3237,7 @@ def main():
 
             avg_eps = round(sum(eps_values) / len(eps_values), 2) if eps_values else 1.0
             debug_log_lines(f"{connector_name} EPS", pop_evidence((path, "eps")),
-                            empty_text="no [logStatus] line with Eps= between 2 and 17 min ago (average defaults to 1.0)")
+                            empty_text="no [logStatus] line with Eps= between 2 and 17 min ago (average defaults to 1.0)", check_names=mon_key)
             is_eps_alarm = (avg_eps < min_eps) or (max_eps != -1 and avg_eps > max_eps)
             ts_str = f" (Log time: {latest_log_ts})"
 
@@ -3157,6 +3278,7 @@ def main():
             ts_str = f" (Log time: {latest_log_ts})"
 
             if not os.path.exists(agent_log_path):
+                debug_check_note(f"{connector_name} activity", f"{agent_log_path} does not exist", mon_key)
                 is_inactive_alarm = True
                 alarm_msg = f"{connector_name}: is inactive! Log file missing: {agent_log_path}.{ts_str}"
                 clear_msg = f"{connector_name}: log file detected and active.{ts_str}"
@@ -3165,9 +3287,9 @@ def main():
                     last_mod_time = os.path.getmtime(agent_log_path)
                     age_seconds = time.time() - last_mod_time
                     age_minutes = round(age_seconds / 60.0, 1)
-                    if IS_DEBUG_MODE:
-                        write_log(f"{connector_name} activity: {agent_log_path} last modified "
-                                  f"{datetime.fromtimestamp(last_mod_time).strftime('%Y-%m-%d %H:%M:%S')} ({age_minutes} min ago)", level="EVIDENCE")
+                    debug_check_note(f"{connector_name} activity",
+                                     f"{agent_log_path} last modified {datetime.fromtimestamp(last_mod_time).strftime('%Y-%m-%d %H:%M:%S')} ({age_minutes} min ago)",
+                                     mon_key)
 
                     is_inactive_alarm = age_seconds > max_age_sec
                     alarm_msg = f"{connector_name}: is inactive! agent.log was last updated {age_minutes} minutes ago (Threshold: <= {max_age_min} min).{ts_str}"
@@ -3435,7 +3557,7 @@ def main():
             lic_severity = get_cfg_val("AlertSeverity_Func12", "WARN")
             found, limit_val, current_eps_val, status_str, log_ts, err_msg = check_manager_license()
             debug_log_lines("ESM Manager license", pop_evidence(("manager", "license")),
-                            empty_text="no LicenseInfoSummary line found in server.status.log/server.status.log.1")
+                            empty_text="no LicenseInfoSummary line found in server.status.log/server.status.log.1", check_names="ManagerLicenseCheck")
             ts_str = f" (Log time: {log_ts})"
 
             if not found:
@@ -3504,7 +3626,7 @@ def main():
             min_heap_free_pct = float(get_cfg_val("ManagerMinHeapFreePercentThreshold", "10.0"))
             found, committed, init_val, max_val, used, used_pct, free_pct, log_ts, err_msg = check_manager_heap_memory()
             debug_log_lines("ESM Manager heap", pop_evidence(("manager", "heap")),
-                            empty_text="no HeapMemoryUsage line found in server.status.log/server.status.log.1")
+                            empty_text="no HeapMemoryUsage line found in server.status.log/server.status.log.1", check_names="ManagerHeapCheck")
             ts_str = f" (Log time: {log_ts})"
 
             if not found:
@@ -3546,7 +3668,7 @@ def main():
 
             found, used_mb, total_mb, used_pct, free_pct, log_ts, err_msg = check_connector_memory(path)
             debug_log_lines(f"{connector_name} memory", pop_evidence((path, "memory")),
-                            empty_text="no 'Memory Usage' line found in agent.log/agent.log.1")
+                            empty_text="no 'Memory Usage' line found in agent.log/agent.log.1", check_names=mon_key)
             if not found:
                 continue
 
@@ -3644,7 +3766,7 @@ def main():
 
                 samples = get_raw_event_counts_in_window(path, raw_lookback_min)
                 debug_log_lines(f"{connector_name} raw_events", pop_evidence((path, "raw_events")),
-                                empty_text=f"no [logStatus] line with a raw event counter in the last {raw_lookback_min} min")
+                                empty_text=f"no [logStatus] line with a raw event counter in the last {raw_lookback_min} min", check_names=m_key_f16)
 
                 if len(samples) < 2:
                     write_log(f"{connector_name}: only {len(samples)} raw event sample(s) in the last {raw_lookback_min} min. Skipping raw event flow evaluation.", level="DEBUG")
@@ -3670,7 +3792,7 @@ def main():
 
             # Function 17
             if f17_active:
-                debug_log_line(f"{connector_name} drop_count", status_info["log_dt"], status_info.get("log_line"))
+                debug_log_line(f"{connector_name} drop_count", status_info["log_dt"], status_info.get("log_line"), check_names=f"{connector_name}.drop_count")
                 drop_cnt = status_info["drop_count"]
                 if drop_cnt is not None:
                     is_drop_alarm = (drop_cnt > 0)
@@ -3685,7 +3807,7 @@ def main():
 
             # Function 18
             if f18_active:
-                debug_log_line(f"{connector_name} slc_rate", status_info["log_dt"], status_info.get("log_line"))
+                debug_log_line(f"{connector_name} slc_rate", status_info["log_dt"], status_info.get("log_line"), check_names=f"{connector_name}.slc_rate")
                 slc_rate = status_info["slc_rate"]
                 if slc_rate is not None:
                     is_slc_alarm = (slc_rate == 0.0)
@@ -3700,7 +3822,7 @@ def main():
 
             # Function 19
             if f19_active:
-                debug_log_line(f"{connector_name} status", status_info["log_dt"], status_info.get("log_line"))
+                debug_log_line(f"{connector_name} status", status_info["log_dt"], status_info.get("log_line"), check_names=f"{connector_name}.status")
                 dest_status = status_info["dest_status"]
                 status_exc = status_info["status_exception"]
                 is_dest_alarm = (dest_status.lower() != "up")
