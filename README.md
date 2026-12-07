@@ -71,6 +71,7 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `--run-only <check>` | Run only the given check(s). Implies `-Check` |
 | `--exclude-check <check>` | Skip the given check(s), even if enabled, and run everything else. Implies `-Check` |
 | `--show-checks` | List the check ids for `--run-only` and `--exclude-check` |
+| `--run-only-check <setting>` | Run only the check behind a setting key from `-CheckConfig`, e.g. `myconn.raw_events.enabled`. Implies `-Check` |
 | `--copy-to-shared` | Copy the configuration and state file to the shared directories. Off by default |
 | `-ConnectorPath <path>` | Override the connector root directory |
 | `-Debug` | Print log output to the console, with colors |
@@ -91,6 +92,29 @@ python3 logmonitor.py -Check --exclude-check tls,cpu        # everything except 
 - A check selected with `--run-only` must still be enabled in `logmonitor.properties`.
 - A skipped check keeps its current state. No ALARM, CLEAR or "check disabled" message is sent for it, and it continues from the same state on the next normal run.
 - The exit code only reflects the checks that ran.
+
+### Testing a single check with `--run-only-check`
+
+`--run-only-check` takes a setting key exactly as `-CheckConfig` lists it, and runs only the check behind it. A per-connector key limits the check to that connector. The `.enabled` suffix is optional.
+
+| Setting key | Runs |
+|-------------|------|
+| `myconn.raw_events.enabled` | Raw event flow for connector `myconn` only |
+| `myconn.agentstats.sent` | AgentStats sent events (S) for `myconn` |
+| `myconn.enabled` | All checks for `myconn` |
+| `DiskCheckEnabled` | Disk check |
+| `ConnectorRawEventCheckEnabled` | Raw event flow for all connectors |
+
+Combine it with `-Debug` to see how the check reached its decision. For every check that reads a log file, the output shows the log file, the line number and the log line(s) used, followed by the result:
+
+```text
+$ python3 logmonitor.py --run-only-check myconn.memory.enabled -Debug
+[...] [INFO] Check selection: --run-only-check myconn.memory.enabled -> memory (connector 'myconn'). ...
+[...] [EVIDENCE] myconn memory: /opt/arcsight/connectors/myconn/current/logs/agent.log:4711 | [2026-12-07 09:34:33,2][INFO ][...] Memory Usage: 300 Mb out of 1000 Mb
+[...] [EVIDENCE] RESULT myconn_memory: OK - myconn Memory OK. Free Memory: 70.0% (Used: 300 Mb / 1000 Mb). ...
+```
+
+The check must still be enabled in `logmonitor.properties`; if a setting stops it, a warning names that setting. Like `--run-only`, all other checks are skipped and keep their state.
 
 ### Running as several users
 

@@ -22,10 +22,19 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.24.1
-DATE        : 2026-11-30
+VERSION     : 3.25.0
+DATE        : 2026-12-07
 
 CHANGELOG   :
+  v3.25.0 (2026-12-07)
+    - New option --run-only-check <SETTING> (-RunOnlyCheck): runs only the check behind a
+      setting key exactly as listed by -CheckConfig, e.g. myconn.raw_events.enabled
+      (that connector only), myconn.enabled (all checks for one connector) or
+      DiskCheckEnabled. Implies -Check. Warns when a setting in logmonitor.properties
+      or a missing installation stops the selected check from running.
+    - -Debug now prints, for every check that reads a log file, the log file, line
+      number and log line(s) used for the decision (agent.log/agent.log.1 and
+      server.status.log/.1), and the evaluated result (RESULT ... OK/ALARM) of every check.
   v3.24.1 (2026-11-30)
     - Run lock: in addition to logmonitor.lock next to the state file, every run also
       locks /tmp/logmonitor_<id>.lock (id derived from the state directory), which all
@@ -212,6 +221,142 @@ EXCLUDED_CHECKS = set()
 # Set from --copy-to-shared in main(): copy config and state to the shared directories
 COPY_TO_SHARED = False
 
+# Set from --run-only-check in main(): {(check id, connector name or None)}
+RUN_ONLY_CHECK_PAIRS = set()
+RUN_ONLY_CHECK_NOTES = []
+
+# Checks that run per connector, and the per-connector setting suffix that controls each one
+CONNECTOR_CHECK_IDS = ["pattern", "eps", "activity", "memory", "raw_events", "drop_count",
+                       "slc_rate", "status", "agentstats"]
+CONNECTOR_SETTING_SUFFIXES = {
+    "pattern": ["pattern"], "eps": ["eps"], "min_eps": ["eps"], "max_eps": ["eps"],
+    "activity": ["activity"], "memory": ["memory"], "raw_events": ["raw_events"],
+    "drop_count": ["drop_count"], "slc_rate": ["slc_rate"], "status": ["status"],
+    "agentstats": ["agentstats"], "agentstats.missing": ["agentstats_missing"],
+    "agentstats.cache": ["agentstats_cache"], "agentstats.threads": ["agentstats_threads"],
+    "agentstats.sent": ["agentstats_sent"], "agentstats.throughput": ["agentstats_throughput"],
+}
+# Global settings (as shown by -CheckConfig) and the check(s) they belong to
+GLOBAL_SETTING_CHECKS = {
+    "TestAlarmEnabled": ["testalarm"], "TestAlarmTime": ["testalarm"],
+    "PatternSearchEnabled": ["pattern"], "PatternString": ["pattern"],
+    "PatternThresholdCount": ["pattern"], "PatternLookbackMinutes": ["pattern"],
+    "EpsSearchEnabled": ["eps"], "EpsLookbackMinutes": ["eps"],
+    "ConnectorActivityCheckEnabled": ["activity"], "ConnectorMaxLogAgeMinutes": ["activity"],
+    "DiskCheckEnabled": ["disk"], "DefaultMinDiskFreePercentThreshold": ["disk"],
+    "RamCheckEnabled": ["ram"], "MaxRamUsagePercentThreshold": ["ram"],
+    "CpuCheckEnabled": ["cpu"], "MaxCpuUsagePercentThreshold": ["cpu"],
+    "UserCheckEnabled": ["password", "account"], "MonitoredUsers": ["password", "account"],
+    "PasswordExpireThresholdDays": ["password"], "AccountExpireThresholdDays": ["account"],
+    "ManagerCheckEnabled": ["manager"], "ArcMCCheckEnabled": ["arcmc"], "LoggerCheckEnabled": ["logger"],
+    "ManagerLicenseCheckEnabled": ["license"],
+    "TlsCertCheckEnabled": ["tls"], "TlsCertDaysThreshold": ["tls"],
+    "ManagerHeapCheckEnabled": ["heap"], "ManagerMinHeapFreePercentThreshold": ["heap"],
+    "ConnectorMemoryCheckEnabled": ["memory"], "ConnectorMinMemoryFreePercentThreshold": ["memory"],
+    "ConnectorRawEventCheckEnabled": ["raw_events"], "RawEventLookbackMinutes": ["raw_events"],
+    "ConnectorDropCountCheckEnabled": ["drop_count"], "ConnectorSlcRateCheckEnabled": ["slc_rate"],
+    "ConnectorStatusCheckEnabled": ["status"], "AgentStatsCheckEnabled": ["agentstats"],
+}
+# The global enable setting of each check
+CHECK_GLOBAL_ENABLE_KEY = {
+    "testalarm": "TestAlarmEnabled", "pattern": "PatternSearchEnabled", "eps": "EpsSearchEnabled",
+    "activity": "ConnectorActivityCheckEnabled", "disk": "DiskCheckEnabled", "ram": "RamCheckEnabled",
+    "cpu": "CpuCheckEnabled", "password": "UserCheckEnabled", "account": "UserCheckEnabled",
+    "manager": "ManagerCheckEnabled", "arcmc": "ArcMCCheckEnabled", "logger": "LoggerCheckEnabled",
+    "license": "ManagerLicenseCheckEnabled", "tls": "TlsCertCheckEnabled", "heap": "ManagerHeapCheckEnabled",
+    "memory": "ConnectorMemoryCheckEnabled", "raw_events": "ConnectorRawEventCheckEnabled",
+    "drop_count": "ConnectorDropCountCheckEnabled", "slc_rate": "ConnectorSlcRateCheckEnabled",
+    "status": "ConnectorStatusCheckEnabled", "agentstats": "AgentStatsCheckEnabled",
+}
+
+def resolve_run_only_check(values, connector_names):
+    """
+    Converts --run-only-check values (setting keys as listed by -CheckConfig) into a set of
+    (check id, connector name or None) pairs. Examples:
+      DiskCheckEnabled                     -> disk
+      ConnectorRawEventCheckEnabled        -> raw_events for all connectors
+      myconn.raw_events.enabled            -> raw_events for connector 'myconn' only
+      myconn.agentstats.sent.enabled       -> AgentStats sent events for 'myconn'
+      myconn.enabled                       -> all connector checks for 'myconn'
+    The trailing '.enabled' may be left out. Raises ValueError for unknown keys.
+    """
+    global_lookup = {k.lower(): v for k, v in GLOBAL_SETTING_CHECKS.items()}
+    pairs = set()
+    notes = []
+    for value in values or []:
+        for raw_key in str(value).split(","):
+            key = raw_key.strip()
+            if not key:
+                continue
+
+            if key.lower() in global_lookup:
+                check_ids = global_lookup[key.lower()]
+                for check_id in check_ids:
+                    pairs.add((check_id, None))
+                notes.append((key, check_ids, None))
+                continue
+
+            # Per-connector key: <connector>[.<check>][.enabled]
+            matches = [c for c in connector_names if key == c or key.startswith(c + ".")]
+            if not matches:
+                if "." in key:
+                    raise ValueError(f"Unknown connector in '{key}'. Connectors found: {', '.join(sorted(connector_names)) or 'none'}. "
+                                     f"Use -CheckConfig to list the setting keys.")
+                raise ValueError(f"'{key}' is not a check setting. Use -CheckConfig to list the setting keys "
+                                 f"(e.g. DiskCheckEnabled or <connector>.raw_events.enabled).")
+            connector = max(matches, key=len)
+            rest = key[len(connector):].lstrip(".")
+            if rest == "enabled":
+                rest = ""
+            elif rest.endswith(".enabled"):
+                rest = rest[:-len(".enabled")]
+
+            if rest == "":
+                check_ids = list(CONNECTOR_CHECK_IDS)
+            elif rest in CONNECTOR_SETTING_SUFFIXES:
+                check_ids = CONNECTOR_SETTING_SUFFIXES[rest]
+            else:
+                raise ValueError(f"'{key}' is not a check setting for connector '{connector}'. "
+                                 f"Use -CheckConfig to list the setting keys.")
+            for check_id in check_ids:
+                pairs.add((check_id, connector))
+            notes.append((key, check_ids, connector))
+    return pairs, notes
+
+def get_check_enable_keys(check_id, connector):
+    """Returns the settings in logmonitor.properties that must all be true for a check to run."""
+    parent = CHECK_PARENT.get(check_id)
+    keys = [CHECK_GLOBAL_ENABLE_KEY.get(parent or check_id)]
+    if connector:
+        keys.append(f"{connector}.enabled")
+        if parent:
+            keys.append(f"{connector}.{parent}.enabled")
+            keys.append(f"{connector}.{parent}.{check_id[len(parent) + 1:]}.enabled")
+        elif check_id in CONNECTOR_CHECK_IDS:
+            keys.append(f"{connector}.{check_id}.enabled")
+    return [k for k in keys if k]
+
+def log_run_only_check_selection(connector_names):
+    """Logs what --run-only-check selected and warns about anything that will stop it from running."""
+    install_checks = {"manager": (is_manager_installed, MANAGER_DIR_PATH),
+                      "license": (is_manager_installed, MANAGER_DIR_PATH),
+                      "heap": (is_manager_installed, MANAGER_DIR_PATH),
+                      "arcmc": (is_arcmc_installed, ARCMC_DIR_PATH),
+                      "logger": (is_logger_installed, LOGGER_DIR_PATH)}
+    for key, check_ids, connector in RUN_ONLY_CHECK_NOTES:
+        scope = f"connector '{connector}'" if connector else ("all connectors" if any(c in CONNECTOR_CHECK_IDS or c in CHECK_PARENT for c in check_ids) else "this host")
+        write_log(f"Check selection: --run-only-check {key} -> {', '.join(check_ids)} ({scope}). All other checks are skipped and keep their state.")
+        for check_id in check_ids:
+            for conn in ([connector] if connector else ([None] + connector_names if check_id in CONNECTOR_CHECK_IDS else [None])):
+                for enable_key in get_check_enable_keys(check_id, conn):
+                    if not get_cfg_bool(enable_key, "true"):
+                        write_log(f"--run-only-check: {enable_key}=false in logmonitor.properties, so '{check_id}'"
+                                  f"{' for ' + conn if conn else ''} will not be evaluated.", level="WARN")
+            if check_id in install_checks and not install_checks[check_id][0]():
+                write_log(f"--run-only-check: '{check_id}' only runs where {install_checks[check_id][1]} exists, which is not the case on this host.", level="WARN")
+            if check_id == "logger" and is_manager_installed():
+                write_log("--run-only-check: 'logger' is not run on a host where ESM Manager is installed.", level="WARN")
+
 def resolve_check_ids(values):
     """
     Converts --run-only / --exclude-check values to a set of check ids.
@@ -242,7 +387,24 @@ def resolve_check_ids(values):
         raise ValueError(f"Unknown check(s): {', '.join(unknown)}. Use --show-checks to list valid checks.")
     return result
 
-def check_selected(check_id):
+def check_selected(check_id, connector=None):
+    """
+    True if a check should run according to --run-only, --exclude-check and --run-only-check.
+    connector limits the question to one connector (for checks that run per connector).
+    The settings in logmonitor.properties still decide whether a selected check is enabled.
+    A check that is not selected is skipped completely: its state is kept unchanged and
+    no ALARM, CLEAR or 'check disabled' message is generated for it.
+    """
+    if not _check_selected_by_id(check_id):
+        return False
+    if RUN_ONLY_CHECK_PAIRS:
+        parent = CHECK_PARENT.get(check_id)
+        related = {check_id} | ({parent} if parent else set()) | set(CHECK_GROUPS.get(check_id, []))
+        return any(cid in related and (conn is None or connector is None or conn == connector)
+                   for cid, conn in RUN_ONLY_CHECK_PAIRS)
+    return True
+
+def _check_selected_by_id(check_id):
     """
     True if a check should run according to --run-only / --exclude-check.
     The settings in logmonitor.properties still decide whether a selected check is enabled.
@@ -353,6 +515,19 @@ PARAMETERS:
   --show-checks   (alias -ShowChecks)
       List the check ids that can be used with --run-only and --exclude-check.
 
+  --run-only-check <SETTING>   (alias -RunOnlyCheck)
+      Run only the check behind a setting key, exactly as listed by -CheckConfig.
+      Implies -Check. Per-connector keys limit the check to that connector:
+        --run-only-check myconn.raw_events.enabled     raw event flow for 'myconn'
+        --run-only-check myconn.agentstats.sent        AgentStats sent events for 'myconn'
+        --run-only-check myconn.enabled                all checks for 'myconn'
+        --run-only-check DiskCheckEnabled              disk check
+        --run-only-check ConnectorRawEventCheckEnabled raw event flow for all connectors
+      The '.enabled' suffix is optional. The check must still be enabled in
+      logmonitor.properties; a warning tells which setting stops it otherwise.
+      With -Debug each check prints the log file, line number and log line(s) it
+      used for its decision, and the evaluated result.
+
   --copy-to-shared   (alias -CopyToShared)
       Copy logmonitor.properties and the state file to the shared directories
       (SharedLogMonitorPath and /shared/media/arcsight/alertlogs/scripts).
@@ -449,12 +624,13 @@ def parse_arguments():
     parser.add_argument("-RunOnly", "--run-only", dest="run_only", action="append", default=[], metavar="CHECK", help="Run only the given check(s). Implies -Check. See --show-checks.")
     parser.add_argument("-ExcludeCheck", "--exclude-check", dest="exclude_check", action="append", default=[], metavar="CHECK", help="Skip the given check(s) even if enabled. Implies -Check. See --show-checks.")
     parser.add_argument("-ShowChecks", "--show-checks", dest="show_checks", action="store_true", help="List check ids for --run-only / --exclude-check.")
+    parser.add_argument("-RunOnlyCheck", "--run-only-check", dest="run_only_check", action="append", default=[], metavar="SETTING", help="Run only the check behind a setting key from -CheckConfig, e.g. myconn.raw_events.enabled. Implies -Check.")
     parser.add_argument("-CopyToShared", "--copy-to-shared", dest="copy_to_shared", action="store_true", help="Copy config and state to the shared directories (off by default).")
 
     args, unknown = parser.parse_known_args()
 
     # --run-only / --exclude-check imply -Check when no other action is given
-    if (args.run_only or args.exclude_check) and not (args.check or args.send_test or args.update_config or args.status
+    if (args.run_only or args.exclude_check or args.run_only_check) and not (args.check or args.send_test or args.update_config or args.status
                                                       or args.reset_monitoring or args.reset_config or args.check_config):
         args.check = True
 
@@ -743,6 +919,8 @@ def write_log(message, level="INFO"):
             color_prefix = COLOR_YELLOW
         elif lvl_upper == "SYSLOG":
             color_prefix = COLOR_CYAN
+        elif lvl_upper == "EVIDENCE":
+            color_prefix = "\033[95m"
         else:
             color_prefix = ""
 
@@ -935,7 +1113,7 @@ def read_log_entries(file_paths):
         try:
             with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                 current_dt = None
-                for line in f:
+                for line_no, line in enumerate(f, 1):
                     m = LOG_TS_PATTERN.match(line)
                     if m:
                         try:
@@ -948,6 +1126,8 @@ def read_log_entries(file_paths):
                     if current_dt is None:
                         continue
                     entries.append((current_dt, seq, has_ts, line.rstrip("\r\n")))
+                    if IS_DEBUG_MODE:
+                        _log_line_source[(current_dt, line.rstrip("\r\n"))] = (fpath, line_no)
                     seq += 1
         except Exception as e:
             write_log(f"Error reading log file {fpath}: {e}", level="WARN")
@@ -967,6 +1147,47 @@ def find_latest_log_line(file_paths, predicate):
         if predicate(line):
             return dt, line
     return None, None
+
+# ----------------------------------------------------------------------
+# Debug evidence (-Debug): which log file and log line a check used
+# ----------------------------------------------------------------------
+_log_line_source = {}
+_evidence = {}
+
+def record_evidence(scope, dt, line):
+    """Remembers a log line used by a check (only with -Debug)."""
+    if IS_DEBUG_MODE and dt is not None and line is not None:
+        _evidence.setdefault(scope, []).append((dt, line))
+
+def pop_evidence(scope):
+    items = _evidence.pop(scope, [])
+    items.sort(key=lambda item: item[0])
+    return items
+
+def describe_log_line(dt, line):
+    source = _log_line_source.get((dt, line))
+    return f"{source[0]}:{source[1]}" if source else "unknown file"
+
+def debug_log_lines(label, items, empty_text="no log line used", max_lines=10):
+    """With -Debug: prints the log file, line number and text of the lines a check used."""
+    if not IS_DEBUG_MODE:
+        return
+    if not items:
+        write_log(f"{label}: {empty_text}", level="EVIDENCE")
+        return
+    if len(items) > 1:
+        write_log(f"{label}: {len(items)} log line(s) used", level="EVIDENCE")
+    half = max_lines // 2
+    shown = items if len(items) <= max_lines else items[:half] + [None] + items[-half:]
+    for item in shown:
+        if item is None:
+            write_log(f"{label}:   ... {len(items) - 2 * half} line(s) not shown ...", level="EVIDENCE")
+            continue
+        dt, line = item
+        write_log(f"{label}: {describe_log_line(dt, line)} | {line.strip()}", level="EVIDENCE")
+
+def debug_log_line(label, dt, line, empty_text="no log line used"):
+    debug_log_lines(label, [(dt, line)] if line is not None else [], empty_text)
 
 def get_log_entry_age_minutes(dt):
     """Returns the age in minutes of a log timestamp (datetime) relative to now."""
@@ -1223,6 +1444,8 @@ def handle_alert_state(monitor_key, event_id, is_alarm, alarm_message, clear_mes
         existing_entry = {}
 
     active_msg = alarm_message if is_alarm else clear_message
+    if IS_DEBUG_MODE:
+        write_log(f"RESULT {monitor_key}: {'ALARM' if is_alarm else 'OK'} - {active_msg}", level="EVIDENCE")
 
     existing_entry["isAlarm"] = is_alarm
     existing_entry["stateKey"] = state_key
@@ -1325,6 +1548,7 @@ def check_connector_memory(connector_path):
         return bool(m) and int(m.group("total")) > 0
 
     dt, line = find_latest_log_line(log_files, is_memory_line)
+    record_evidence((connector_path, "memory"), dt, line)
     if dt is None:
         return False, 0, 0, 0.0, 0.0, get_latest_file_timestamp(log_files), "No Memory Usage entry found in agent.log (.1)"
 
@@ -1356,7 +1580,7 @@ def parse_latest_agent_stats(connector_path):
         if m:
             content = m.group("content")
             if "ET=" in content and "HT=" in content:
-                entries.append((dt, content))
+                entries.append((dt, content, line))
 
     if not entries:
         return None
@@ -1368,7 +1592,7 @@ def parse_latest_agent_stats(connector_path):
     valid_up_entry = None
     any_recent_entry = None
 
-    for dt, content in entries:
+    for dt, content, line in entries:
         if dt > cutoff_end:
             continue
         if dt < cutoff_start:
@@ -1395,6 +1619,9 @@ def parse_latest_agent_stats(connector_path):
             "S": int(s_val) if s_val.isdigit() else 0,
             "T": float(t_val) if t_val.replace(".", "", 1).isdigit() or (t_val.startswith("-") and t_val[1:].replace(".", "", 1).isdigit()) else 0.0
         }
+
+        entry_dict["dt"] = dt
+        entry_dict["line"] = line
 
         if not any_recent_entry:
             any_recent_entry = entry_dict
@@ -1454,6 +1681,7 @@ def get_sent_event_samples_in_window(connector_path, window_start_min=17, window
                 continue
 
             samples.append((dt, int(s_val)))
+            record_evidence((connector_path, "agentstats_sent"), dt, line)
     except Exception as e:
         write_log(f"Error collecting sent event samples for {connector_path}: {e}", level="WARN")
 
@@ -1534,6 +1762,7 @@ def parse_latest_connector_log_status(connector_path):
             if parsed_data is not None:
                 parsed_data["log_time"] = dt.strftime("%Y-%m-%d %H:%M:%S")
                 parsed_data["log_dt"] = dt
+                parsed_data["log_line"] = line
                 return parsed_data
     except Exception as e:
         write_log(f"Error parsing logStatus for {connector_path}: {e}", level="WARN")
@@ -1554,6 +1783,7 @@ def get_raw_event_counts_in_window(connector_path, lookback_minutes):
             parsed_data = parse_connector_log_status_line(line)
             if parsed_data is not None and parsed_data.get("raw_event_count") is not None:
                 samples.append((dt, parsed_data["raw_event_count"]))
+                record_evidence((connector_path, "raw_events"), dt, line)
     except Exception as e:
         write_log(f"Error collecting raw event counts for {connector_path}: {e}", level="WARN")
     samples.reverse()
@@ -1596,6 +1826,7 @@ def check_manager_license():
         log_files,
         lambda l: "LicenseInfoSummary" in l and "Events Per Second (EPS)" in l and pattern.search(l) is not None
     )
+    record_evidence(("manager", "license"), dt, line)
     if dt is None:
         return False, None, None, None, get_latest_file_timestamp(log_files), "No LicenseInfoSummary entry found in server.status.log (.1)"
 
@@ -1615,6 +1846,7 @@ def check_manager_heap_memory():
         return bool(m) and int(m.group("max")) > 0
 
     dt, line = find_latest_log_line(log_files, is_heap_line)
+    record_evidence(("manager", "heap"), dt, line)
     if dt is None:
         return False, 0, 0, 0, 0, 0.0, 0.0, get_latest_file_timestamp(log_files), "No HeapMemoryUsage entry found in server.status.log (.1)"
 
@@ -1767,6 +1999,7 @@ def get_user_expiration_info(username):
 
 def main():
     global IS_DEBUG_MODE, previous_state, current_state, RUN_ONLY_CHECKS, EXCLUDED_CHECKS, COPY_TO_SHARED
+    global RUN_ONLY_CHECK_PAIRS, RUN_ONLY_CHECK_NOTES
     args = parse_arguments()
     IS_DEBUG_MODE = args.debug
     COPY_TO_SHARED = args.copy_to_shared
@@ -1886,6 +2119,14 @@ def main():
                     prop_path = os.path.join(full_path, "current/user/agent/agent.properties")
                     if os.path.exists(prop_path):
                         target_paths.append(full_path)
+
+    if args.run_only_check:
+        try:
+            RUN_ONLY_CHECK_PAIRS, RUN_ONLY_CHECK_NOTES = resolve_run_only_check(
+                args.run_only_check, [os.path.basename(p) for p in target_paths])
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
 
     if args.check_config:
         COLOR_RESET = "\033[0m"
@@ -2344,7 +2585,9 @@ def main():
             write_log(f"Check selection: --run-only {', '.join(sorted(RUN_ONLY_CHECKS))} (all other checks skipped, their state is kept)")
         if EXCLUDED_CHECKS:
             write_log(f"Check selection: --exclude-check {', '.join(sorted(EXCLUDED_CHECKS))} (skipped, their state is kept)")
-        if RUN_ONLY_CHECKS and not [c for c in CHECK_IDS if check_selected(c)]:
+        if RUN_ONLY_CHECK_NOTES:
+            log_run_only_check_selection([os.path.basename(p) for p in target_paths])
+        if (RUN_ONLY_CHECKS or RUN_ONLY_CHECK_PAIRS) and not [c for c in CHECK_IDS if check_selected(c)]:
             write_log("Check selection: every --run-only check is also excluded. Nothing to run.", level="WARN")
 
         # Max allowed age of the newest matching log line before a value is considered outdated
@@ -2431,7 +2674,7 @@ def main():
         evid_t = get_cfg_val("AlertEventID_AgentStats_Throughput", "ARC045")
         sev_t = get_cfg_val("AlertSeverity_AgentStats_Throughput", "WARN")
 
-        agentstats_paths = target_paths if check_selected("agentstats") else []
+        agentstats_paths = [p for p in target_paths if check_selected("agentstats", os.path.basename(p))]
         if agentstats_paths:
             write_log("--- CHECK (Func 20): Advanced AgentStats Separate Checks ---")
 
@@ -2448,7 +2691,7 @@ def main():
             def clear_disabled_agentstats_check(mon_key, evid):
                 sub_name = mon_key[len(connector_name) + len("_agentstats_"):]
                 sub_label = {"t": "throughput"}.get(sub_name, sub_name)
-                if not check_selected(f"agentstats_{sub_label}"):
+                if not check_selected(f"agentstats_{sub_label}", connector_name):
                     return  # skipped via --run-only / --exclude-check
                 handle_check_disabled(mon_key, evid, f"Connector [{connector_name}]: agentstats {sub_label}")
 
@@ -2464,11 +2707,11 @@ def main():
                 clear_disabled_agentstats_check(key_t, evid_t)
                 continue
 
-            sub_missing_en = check_selected("agentstats_missing") and get_cfg_bool(f"{connector_name}.agentstats.missing.enabled", "true")
-            sub_cache_en = check_selected("agentstats_cache") and get_cfg_bool(f"{connector_name}.agentstats.cache.enabled", "true")
-            sub_threads_en = check_selected("agentstats_threads") and get_cfg_bool(f"{connector_name}.agentstats.threads.enabled", "true")
-            sub_sent_en = check_selected("agentstats_sent") and get_cfg_bool(f"{connector_name}.agentstats.sent.enabled", "true")
-            sub_throughput_en = check_selected("agentstats_throughput") and get_cfg_bool(f"{connector_name}.agentstats.throughput.enabled", "true")
+            sub_missing_en = check_selected("agentstats_missing", connector_name) and get_cfg_bool(f"{connector_name}.agentstats.missing.enabled", "true")
+            sub_cache_en = check_selected("agentstats_cache", connector_name) and get_cfg_bool(f"{connector_name}.agentstats.cache.enabled", "true")
+            sub_threads_en = check_selected("agentstats_threads", connector_name) and get_cfg_bool(f"{connector_name}.agentstats.threads.enabled", "true")
+            sub_sent_en = check_selected("agentstats_sent", connector_name) and get_cfg_bool(f"{connector_name}.agentstats.sent.enabled", "true")
+            sub_throughput_en = check_selected("agentstats_throughput", connector_name) and get_cfg_bool(f"{connector_name}.agentstats.throughput.enabled", "true")
 
             # Disabled sub-checks are handled up front so they are reported even if no log line is found below
             if not sub_missing_en:
@@ -2485,6 +2728,10 @@ def main():
             stats = parse_latest_agent_stats(path)
             conn_name_val = stats["N"] if stats else connector_name
             log_ts_str = f" (Log time: {stats['timestamp']})" if stats else " (Log time: N/A)"
+            if sub_missing_en or sub_cache_en or sub_threads_en or sub_throughput_en:
+                debug_log_line(f"Connector [{connector_name}] agentstats (missing/cache/threads/throughput)",
+                               stats.get("dt") if stats else None, stats.get("line") if stats else None,
+                               empty_text="no [logStatus] line with ET/HT (ET=Down excluded) between 2 and 17 min ago in agent.log/agent.log.1")
 
             if sub_missing_en:
                 if not stats:
@@ -2571,6 +2818,8 @@ def main():
                     legacy_s_entry.pop("lastChangeTime", None)
 
                 s_samples = get_sent_event_samples_in_window(path, 17, 2)
+                debug_log_lines(f"Connector [{connector_name}] agentstats sent (S)", pop_evidence((path, "agentstats_sent")),
+                                empty_text="no [logStatus] line with S= between 2 and 17 min ago in agent.log/agent.log.1")
 
                 if len(s_samples) < 2:
                     write_log(f"Connector [{conn_name_val}]: only {len(s_samples)} sent event (S) sample(s) in window 2-17 min ago. Skipping sent events evaluation.", level="DEBUG")
@@ -2631,7 +2880,7 @@ def main():
         event_id_f1 = get_cfg_val("AlertEventID_Func1", "ARC021")
         severity_f1 = get_cfg_val("AlertSeverity_Func1", "WARN")
 
-        pattern_paths = target_paths if check_selected("pattern") else []
+        pattern_paths = [p for p in target_paths if check_selected("pattern", os.path.basename(p))]
         if pattern_paths:
             write_log(f"--- CHECK (Func 1): Pattern Search ---")
 
@@ -2664,8 +2913,11 @@ def main():
                     if p in line:
                         pattern_counts[p] += 1
                         total_match_count += 1
+                        record_evidence((path, "pattern"), log_time, line)
 
             is_pattern_alarm = total_match_count >= pattern_thresh
+            debug_log_lines(f"{connector_name} pattern", pop_evidence((path, "pattern")),
+                            empty_text=f"no line matching {pattern_list} in the last {lookback_min} min of agent.log/agent.log.1")
             ts_str = f" (Log time: {latest_log_ts})"
 
             details_str = ", ".join([f"'{p}': {pattern_counts[p]}" for p in pattern_list])
@@ -2692,7 +2944,7 @@ def main():
         event_id_f2 = get_cfg_val("AlertEventID_Func2", "ARC022")
         severity_f2 = get_cfg_val("AlertSeverity_Func2", "WARN")
 
-        eps_paths = target_paths if check_selected("eps") else []
+        eps_paths = [p for p in target_paths if check_selected("eps", os.path.basename(p))]
         if eps_paths:
             write_log(f"--- CHECK (Func 2): Connector EPS (Window: 2-17 min ago) ---")
 
@@ -2728,10 +2980,13 @@ def main():
                 if eps_match:
                     try:
                         eps_values.append(float(eps_match.group(1)))
+                        record_evidence((path, "eps"), log_time, line)
                     except ValueError:
                         pass
 
             avg_eps = round(sum(eps_values) / len(eps_values), 2) if eps_values else 1.0
+            debug_log_lines(f"{connector_name} EPS", pop_evidence((path, "eps")),
+                            empty_text="no [logStatus] line with Eps= between 2 and 17 min ago (average defaults to 1.0)")
             is_eps_alarm = (avg_eps < min_eps) or (max_eps != -1 and avg_eps > max_eps)
             ts_str = f" (Log time: {latest_log_ts})"
 
@@ -2754,7 +3009,7 @@ def main():
         event_id_f3 = get_cfg_val("AlertEventID_Func3", "ARC023")
         severity_f3 = get_cfg_val("AlertSeverity_Func3", "WARN")
 
-        activity_paths = target_paths if check_selected("activity") else []
+        activity_paths = [p for p in target_paths if check_selected("activity", os.path.basename(p))]
         if activity_paths:
             write_log(f"--- CHECK (Func 3): Connector Activity Check (agent.log modified <= {max_age_min} min) ---")
 
@@ -2780,6 +3035,9 @@ def main():
                     last_mod_time = os.path.getmtime(agent_log_path)
                     age_seconds = time.time() - last_mod_time
                     age_minutes = round(age_seconds / 60.0, 1)
+                    if IS_DEBUG_MODE:
+                        write_log(f"{connector_name} activity: {agent_log_path} last modified "
+                                  f"{datetime.fromtimestamp(last_mod_time).strftime('%Y-%m-%d %H:%M:%S')} ({age_minutes} min ago)", level="EVIDENCE")
 
                     is_inactive_alarm = age_seconds > max_age_sec
                     alarm_msg = f"{connector_name}: is inactive! agent.log was last updated {age_minutes} minutes ago (Threshold: <= {max_age_min} min).{ts_str}"
@@ -3044,6 +3302,8 @@ def main():
             lic_event_id = get_cfg_val("AlertEventID_Func12", "ARC032")
             lic_severity = get_cfg_val("AlertSeverity_Func12", "WARN")
             found, limit_val, current_eps_val, status_str, log_ts, err_msg = check_manager_license()
+            debug_log_lines("ESM Manager license", pop_evidence(("manager", "license")),
+                            empty_text="no LicenseInfoSummary line found in server.status.log/server.status.log.1")
             ts_str = f" (Log time: {log_ts})"
 
             if not found:
@@ -3109,6 +3369,8 @@ def main():
             heap_severity = get_cfg_val("AlertSeverity_Func14", "WARN")
             min_heap_free_pct = float(get_cfg_val("ManagerMinHeapFreePercentThreshold", "10.0"))
             found, committed, init_val, max_val, used, used_pct, free_pct, log_ts, err_msg = check_manager_heap_memory()
+            debug_log_lines("ESM Manager heap", pop_evidence(("manager", "heap")),
+                            empty_text="no HeapMemoryUsage line found in server.status.log/server.status.log.1")
             ts_str = f" (Log time: {log_ts})"
 
             if not found:
@@ -3139,7 +3401,7 @@ def main():
         conn_mem_event_id = get_cfg_val("AlertEventID_Func15", "ARC035")
         conn_mem_severity = get_cfg_val("AlertSeverity_Func15", "WARN")
 
-        for path in (target_paths if check_selected("memory") else []):
+        for path in [p for p in target_paths if check_selected("memory", os.path.basename(p))]:
             connector_name = os.path.basename(path)
             mon_key = f"{connector_name}_memory"
             is_check_active = global_conn_mem_enabled and get_cfg_bool(f"{connector_name}.enabled", "true") and get_cfg_bool(f"{connector_name}.memory.enabled", "true")
@@ -3149,6 +3411,8 @@ def main():
                 continue
 
             found, used_mb, total_mb, used_pct, free_pct, log_ts, err_msg = check_connector_memory(path)
+            debug_log_lines(f"{connector_name} memory", pop_evidence((path, "memory")),
+                            empty_text="no 'Memory Usage' line found in agent.log/agent.log.1")
             if not found:
                 continue
 
@@ -3194,10 +3458,10 @@ def main():
             connector_name = os.path.basename(path)
             connector_enabled = get_cfg_bool(f"{connector_name}.enabled", "true")
 
-            sel16 = check_selected("raw_events")
-            sel17 = check_selected("drop_count")
-            sel18 = check_selected("slc_rate")
-            sel19 = check_selected("status")
+            sel16 = check_selected("raw_events", connector_name)
+            sel17 = check_selected("drop_count", connector_name)
+            sel18 = check_selected("slc_rate", connector_name)
+            sel19 = check_selected("status", connector_name)
             if not (sel16 or sel17 or sel18 or sel19):
                 continue
 
@@ -3245,6 +3509,8 @@ def main():
                         legacy_entry.pop(legacy_field, None)
 
                 samples = get_raw_event_counts_in_window(path, raw_lookback_min)
+                debug_log_lines(f"{connector_name} raw_events", pop_evidence((path, "raw_events")),
+                                empty_text=f"no [logStatus] line with a raw event counter in the last {raw_lookback_min} min")
 
                 if len(samples) < 2:
                     write_log(f"{connector_name}: only {len(samples)} raw event sample(s) in the last {raw_lookback_min} min. Skipping raw event flow evaluation.", level="DEBUG")
@@ -3270,6 +3536,7 @@ def main():
 
             # Function 17
             if f17_active:
+                debug_log_line(f"{connector_name} drop_count", status_info["log_dt"], status_info.get("log_line"))
                 drop_cnt = status_info["drop_count"]
                 if drop_cnt is not None:
                     is_drop_alarm = (drop_cnt > 0)
@@ -3284,6 +3551,7 @@ def main():
 
             # Function 18
             if f18_active:
+                debug_log_line(f"{connector_name} slc_rate", status_info["log_dt"], status_info.get("log_line"))
                 slc_rate = status_info["slc_rate"]
                 if slc_rate is not None:
                     is_slc_alarm = (slc_rate == 0.0)
@@ -3298,6 +3566,7 @@ def main():
 
             # Function 19
             if f19_active:
+                debug_log_line(f"{connector_name} status", status_info["log_dt"], status_info.get("log_line"))
                 dest_status = status_info["dest_status"]
                 status_exc = status_info["status_exception"]
                 is_dest_alarm = (dest_status.lower() != "up")
