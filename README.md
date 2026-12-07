@@ -75,12 +75,14 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `--copy-to-shared` | Copy the configuration and state file to the shared directories. Off by default |
 | `-ConnectorPath <path>` | Override the connector root directory |
 | `-Debug` | Print log output to the console, with colors |
+| `--version` | Show the script version |
 
 Run `python3 logmonitor.py -h` for the full help text, which ends with many examples.
 
 Common commands:
 
 ```bash
+python3 logmonitor.py --version                              # show the script version
 python3 logmonitor.py -UpdateConfig -Debug                   # create/update logmonitor.properties
 python3 logmonitor.py -CheckConfig -NonDefault               # settings that differ from the defaults
 python3 logmonitor.py -Check --copy-to-shared                # normal run (cron), publish state

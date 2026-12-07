@@ -22,10 +22,16 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.27.0
+VERSION     : 3.28.0
 DATE        : 2026-12-07
 
 CHANGELOG   :
+  v3.28.0 (2026-12-07)
+    - New option --version (-Version): shows the script version and date. The version is
+      read from this header, so it only has to be updated in one place. The -h banner
+      shows the version too.
+    - The script is referred to as logmonitor.py everywhere (was log_monitor.py in the
+      header and help text).
   v3.27.0 (2026-12-07)
     - The evidence of every check (log file, line number and log line(s) used, or a note
       such as a file modification time) and the time of evaluation are now stored in the
@@ -560,10 +566,30 @@ def show_check_list():
     print("   python3 logmonitor.py -Check --exclude-check tls --exclude-check cpu")
     print("=" * 120)
 
+def get_script_version():
+    """Returns (version, date) from the VERSION and DATE lines in this script's header."""
+    version, date = "unknown", ""
+    try:
+        with open(os.path.realpath(__file__), "r", encoding="utf-8") as f:
+            for _ in range(80):
+                line = f.readline()
+                if not line:
+                    break
+                if line.startswith("VERSION") and ":" in line:
+                    version = line.split(":", 1)[1].strip()
+                elif line.startswith("DATE") and ":" in line:
+                    date = line.split(":", 1)[1].strip()
+                if version != "unknown" and date:
+                    break
+    except OSError:
+        pass
+    return version, date
+
 def print_help_menu():
+    version, _ = get_script_version()
     print("""
 ======================================================================
- ArcSight Log Monitoring Script (Linux)
+ ArcSight Log Monitoring Script (Linux) - version @@VERSION@@
 ======================================================================
 
 DESCRIPTION:
@@ -668,6 +694,9 @@ PARAMETERS:
   -Debug / --debug
       Optional. Enable console output (stdout) with color formatting.
 
+  --version   (alias -Version)
+      Show the script version.
+
   -h / --help
       Show this help menu.
 
@@ -714,6 +743,10 @@ CENTRAL CONFIG SYNC (FLAG FILE):
      This works with or without --copy-to-shared (it only reads from the shared path).
 
 EXAMPLES:
+  Version and help
+    python3 logmonitor.py --version                              # show the script version
+    python3 logmonitor.py -h                                     # this help
+
   Setup and configuration
     python3 logmonitor.py -UpdateConfig -Debug                  # create/update logmonitor.properties
     python3 logmonitor.py -UpdateConfig --copy-to-shared        # ...and publish it to the shared paths
@@ -756,7 +789,7 @@ EXAMPLES:
     python3 logmonitor.py -ResetMonitoring -Debug               # delete state and alert files
     python3 logmonitor.py -ResetMonitoring -Check               # ...and start monitoring again
 ======================================================================
-""")
+""".replace("@@VERSION@@", version))
 
 def parse_arguments():
     parser = argparse.ArgumentParser(
@@ -765,6 +798,7 @@ def parse_arguments():
         add_help=False
     )
     parser.add_argument("-h", "--help", action="store_true", help="Show this help menu.")
+    parser.add_argument("-Version", "--version", dest="show_version", action="store_true", help="Show the script version.")
     parser.add_argument("-Check", "--check", action="store_true", help="Run monitoring checks against threshold settings in logmonitor.properties.")
     parser.add_argument("-SendTest", "--send-test", action="store_true", help="Trigger a manual Test Alarm immediately.")
     parser.add_argument("-UpdateConfig", "--update-config", action="store_true", help="Scan connectors under connector path and update logmonitor.properties.")
@@ -792,6 +826,11 @@ def parse_arguments():
     if (args.run_only or args.exclude_check or args.run_only_check) and not (args.check or args.send_test or args.update_config or args.status
                                                       or args.reset_monitoring or args.reset_config or args.check_config):
         args.check = True
+
+    if args.show_version:
+        version, date = get_script_version()
+        print(f"logmonitor.py version {version}" + (f" ({date})" if date else ""))
+        sys.exit(0)
 
     if args.help or len(sys.argv) == 1 or (not args.check and not args.show_checks and not args.send_test and not args.update_config and not args.status and not args.reset_monitoring and not args.reset_config and not args.check_config):
         print_help_menu()
