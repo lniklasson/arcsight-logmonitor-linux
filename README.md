@@ -71,7 +71,7 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `--run-only <check>` | Run only the given check(s). Implies `-Check` |
 | `--exclude-check <check>` | Skip the given check(s), even if enabled, and run everything else. Implies `-Check` |
 | `--show-checks` | List the check ids for `--run-only` and `--exclude-check` |
-| `--run-only-check <setting>` | Run only the check behind a setting key from `-CheckConfig`, e.g. `myconn.raw_events.enabled`. Implies `-Check` |
+| `--run-only-check <name>` | Run exactly one check, by its name from `-Status` (e.g. `myconn.eps`) or its setting key from `-CheckConfig` (e.g. `myconn.eps.enabled`). Implies `-Check` |
 | `--copy-to-shared` | Copy the configuration and state file to the shared directories. Off by default |
 | `-ConnectorPath <path>` | Override the connector root directory |
 | `-Debug` | Print log output to the console, with colors |
@@ -93,17 +93,36 @@ python3 logmonitor.py -Check --exclude-check tls,cpu        # everything except 
 - A skipped check keeps its current state. No ALARM, CLEAR or "check disabled" message is sent for it, and it continues from the same state on the next normal run.
 - The exit code only reflects the checks that ran.
 
-### Testing a single check with `--run-only-check`
+### Check names and testing a single check
 
-`--run-only-check` takes a setting key exactly as `-CheckConfig` lists it, and runs only the check behind it. A per-connector key limits the check to that connector. The `.enabled` suffix is optional.
+Every check result has a unique name that matches the setting that enables it in `logmonitor.properties`. `-Status` lists each check with its name and setting:
 
-| Setting key | Runs |
-|-------------|------|
-| `myconn.raw_events.enabled` | Raw event flow for connector `myconn` only |
-| `myconn.agentstats.sent` | AgentStats sent events (S) for `myconn` |
-| `myconn.enabled` | All checks for `myconn` |
-| `DiskCheckEnabled` | Disk check |
-| `ConnectorRawEventCheckEnabled` | Raw event flow for all connectors |
+```text
+$ python3 logmonitor.py -Status -Local -Alert -Message
+Host: [host1] | Check: [connector1.eps] | Status: [ALARM] | Setting: connector1.eps.enabled | StateKey: 20261207...
+  Message: connector1: abnormal average EPS! ...
+```
+
+| Check name | Setting in `logmonitor.properties` |
+|------------|------------------------------------|
+| `<connector>.pattern`, `.eps`, `.activity`, `.memory`, `.raw_events`, `.drop_count`, `.slc_rate`, `.status` | `<connector>.<check>.enabled` |
+| `<connector>.agentstats.missing`, `.cache`, `.threads`, `.sent`, `.throughput` | `<connector>.agentstats.<check>.enabled` |
+| `DiskCheck.root`, `DiskCheck.opt` | `DiskCheckEnabled` |
+| `RamCheck`, `CpuCheck`, `ManagerCheck`, `ArcMCCheck`, `LoggerCheck`, `ManagerLicenseCheck`, `ManagerHeapCheck`, `TestAlarm` | `<name>Enabled` |
+| `UserCheck.<user>.password`, `UserCheck.<user>.account` | `UserCheckEnabled` (+ `MonitoredUsers`) |
+| `TlsCertCheck.manager`, `.arcmc`, `.logger` | `TlsCertCheckEnabled` |
+
+Use the name (or the setting key, with `.enabled`) with `--run-only` or `--run-only-check` to run exactly that check:
+
+```bash
+python3 logmonitor.py --run-only connector1.eps -Debug
+python3 logmonitor.py --run-only-check connector1.eps.enabled -Debug
+python3 logmonitor.py --run-only-check DiskCheck.root -Debug
+```
+
+A broader setting key selects more: `connector1.enabled` runs all checks for that connector, and `DiskCheckEnabled` or `ConnectorRawEventCheckEnabled` run that check for every disk or connector.
+
+Check names before v3.26.0 used underscores (`connector1_eps`, `connector_connector1_activity`, `disk_root`, `system_ram`). Existing state is renamed automatically on the first run with v3.26.0, with status and stateKey kept, so the rename sends no ALARM or CLEAR. The old names are still accepted by `--run-only-check`.
 
 Combine it with `-Debug` to see how the check reached its decision. For every check that reads a log file, the output shows the log file, the line number and the log line(s) used, followed by the result:
 
@@ -111,7 +130,7 @@ Combine it with `-Debug` to see how the check reached its decision. For every ch
 $ python3 logmonitor.py --run-only-check myconn.memory.enabled -Debug
 [...] [INFO] Check selection: --run-only-check myconn.memory.enabled -> memory (connector 'myconn'). ...
 [...] [EVIDENCE] myconn memory: /opt/arcsight/connectors/myconn/current/logs/agent.log:4711 | [2026-12-07 09:34:33,2][INFO ][...] Memory Usage: 300 Mb out of 1000 Mb
-[...] [EVIDENCE] RESULT myconn_memory: OK - myconn Memory OK. Free Memory: 70.0% (Used: 300 Mb / 1000 Mb). ...
+[...] [EVIDENCE] RESULT myconn.memory: OK - myconn Memory OK. Free Memory: 70.0% (Used: 300 Mb / 1000 Mb). ...
 ```
 
 The check must still be enabled in `logmonitor.properties`; if a setting stops it, a warning names that setting. Like `--run-only`, all other checks are skipped and keep their state.
