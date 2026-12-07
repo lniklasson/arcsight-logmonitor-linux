@@ -22,10 +22,21 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.28.1
+VERSION     : 3.29.0
 DATE        : 2026-12-07
 
 CHANGELOG   :
+  v3.29.0 (2026-12-07)
+    - -Check -Debug prints one block per check, separated by a line: check name and
+      status (colored), setting, message and evidence (log file, line number, log lines).
+      Checks that collected evidence but were skipped are shown as NOT EVALUATED, and
+      checks switched off in the configuration as DISABLED.
+    - -Status with -Message or -Debug separates the checks with a line, and only the
+      header line of each check is colored.
+    - New option --check-name <NAME> (-CheckName) for -Status: shows only the given
+      check(s). Accepts an exact name (myconn.eps), a parent (myconn), wildcards
+      (myconn.*, *.eps), a setting key (myconn.eps.enabled, DiskCheckEnabled) or an old
+      name (myconn_eps).
   v3.28.1 (2026-12-07)
     - Fix: -Status showed "No state records found for current host" when the script ran
       without --copy-to-shared (since v3.24.0 only the shared copies were read). -Status
@@ -659,6 +670,12 @@ PARAMETERS:
       Also shows when each check was last evaluated and the evidence it used: the log
       file, line number and log line(s), or a note such as a file modification time.
 
+  --check-name <NAME>   (alias -CheckName)
+      Optional filter used with -Status. Shows only the given check(s): an exact name
+      (myconn.eps), a parent (myconn shows all checks of that connector), wildcards
+      (myconn.*, *.eps, DiskCheck*), a setting key (myconn.eps.enabled, DiskCheckEnabled)
+      or an old name (myconn_eps). Comma separated or repeated for several.
+
   --run-only <CHECK>   (alias -RunOnly)
       Run only the given check(s). Implies -Check. The check must still be enabled
       in logmonitor.properties. All other checks are skipped and keep their state.
@@ -773,6 +790,9 @@ EXAMPLES:
     python3 logmonitor.py -Status -Local -Alert -Message        # ...with the latest message
     python3 logmonitor.py -Status -Local -Alert -Message -Debug # ...and the log lines behind it
     python3 logmonitor.py -Status -Alert -Message               # active alarms on all hosts
+    python3 logmonitor.py -Status -Local --check-name myconn.eps -Message -Debug  # one check
+    python3 logmonitor.py -Status --check-name myconn -Message  # all checks of one connector
+    python3 logmonitor.py -Status --check-name "*.eps" -Alert   # EPS alarms on all hosts
 
   Run one check or a few
     python3 logmonitor.py --show-checks                         # check types and their ids
@@ -818,6 +838,7 @@ def parse_arguments():
     parser.add_argument("-Status", "--status", action="store_true", help="Display status overview of checks across monitored hosts.")
     parser.add_argument("-Alert", "--alert", action="store_true", help="Filter -Status output to show only active ALARM entries.")
     parser.add_argument("-Local", "--local", action="store_true", help="Filter -Status output to show only checks for the current host.")
+    parser.add_argument("-CheckName", "--check-name", dest="check_name", action="append", default=[], metavar="NAME", help="With -Status: show only the given check(s). Wildcards allowed, e.g. myconn.* or *.eps.")
     parser.add_argument("-Message", "--message", action="store_true", help="Optional with -Status. Includes the latest message for both ALARM and CLEAR.")
 
     parser.add_argument("-RunOnly", "--run-only", dest="run_only", action="append", default=[], metavar="CHECK", help="Run only the given check(s). Implies -Check. See --show-checks.")
@@ -1092,7 +1113,7 @@ def sync_config_to_shared():
 # ----------------------------------------------------------------------
 # Logging & State Management
 # ----------------------------------------------------------------------
-def write_log(message, level="INFO"):
+def write_log(message, level="INFO", console=True):
     script_log_path = get_cfg_val("ScriptLogPath", DEFAULT_SCRIPT_LOG_PATH)
     max_log_bytes = int(get_cfg_val("MaxScriptLogSizeBytes", "104857600"))
 
@@ -1107,7 +1128,7 @@ def write_log(message, level="INFO"):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     log_line = f"[{timestamp}] [{level}] {message}"
 
-    if IS_DEBUG_MODE:
+    if IS_DEBUG_MODE and console:
         COLOR_RESET = "\033[0m"
         COLOR_RED = "\033[91m"
         COLOR_GREEN = "\033[92m"
@@ -1185,7 +1206,25 @@ def save_state():
     except Exception as e:
         write_log(f"Failed to copy state file to shared path '{shared_file_path}': {e}", level="WARN")
 
-def show_status(alerts_only=False, local_only=False, show_message=False, show_evidence=False):
+def normalize_check_name_filter(pattern):
+    """Turns a --check-name value (name, wildcard, setting key or old name) into a name pattern."""
+    pattern = pattern.strip()
+    if pattern.lower().endswith(".enabled"):
+        pattern = pattern[:-len(".enabled")]
+    elif pattern.endswith("Enabled") and pattern[:-len("Enabled")] in GLOBAL_CHECK_NAMES:
+        pattern = pattern[:-len("Enabled")]
+    return migrate_check_name(pattern).lower()
+
+def check_name_matches(check_name, patterns):
+    """True if the check name matches one of the patterns (exact, wildcard, or a parent such as 'myconn')."""
+    import fnmatch
+    name = check_name.lower()
+    for pattern in patterns:
+        if fnmatch.fnmatchcase(name, pattern) or name.startswith(pattern + "."):
+            return True
+    return False
+
+def show_status(alerts_only=False, local_only=False, show_message=False, show_evidence=False, name_filters=None):
     load_config()
     shared_dir_path = get_cfg_val("SharedLogMonitorPath", DEFAULT_SHARED_PATH)
     current_hostname = socket.gethostname()
@@ -1224,6 +1263,11 @@ def show_status(alerts_only=False, local_only=False, show_message=False, show_ev
 
     scope_str = f"LOCAL HOST [{current_hostname}]" if local_only else "ALL HOSTS"
     filter_str = " (ACTIVE ALERTS ONLY)" if alerts_only else ""
+    name_inputs = [p.strip() for value in (name_filters or []) for p in str(value).split(",") if p.strip()]
+    name_patterns = [normalize_check_name_filter(p) for p in name_inputs]
+    if name_patterns:
+        filter_str += f" (CHECK: {', '.join(name_inputs)})"
+    use_blocks = show_message or show_evidence
 
     print("=" * 80)
     print(f" ArcSight Monitor Status Overview - {scope_str}{filter_str}")
@@ -1261,7 +1305,11 @@ def show_status(alerts_only=False, local_only=False, show_message=False, show_ev
 
                 if alerts_only and not is_alarm:
                     continue
+                if name_patterns and not check_name_matches(check_key, name_patterns):
+                    continue
 
+                if use_blocks and found_entries:
+                    print("-" * 80)
                 found_entries = True
                 if is_disabled:
                     status_str = "DISABLED"
@@ -1270,36 +1318,40 @@ def show_status(alerts_only=False, local_only=False, show_message=False, show_ev
                     status_str = "ALARM" if is_alarm else "CLEAR"
                     color_prefix = COLOR_RED if is_alarm else COLOR_GREEN
 
-                output_line = f"Host: [{host_name}] | Check: [{check_key}] | Status: [{status_str}] | Setting: {setting_for_check_name(check_key)} | StateKey: {state_key}"
+                header_line = f"Host: [{host_name}] | Check: [{check_key}] | Status: [{status_str}] | Setting: {setting_for_check_name(check_key)} | StateKey: {state_key}"
+                output_line = ""
 
                 if show_message and last_msg:
-                    output_line += f"\n  Message: {last_msg}"
+                    output_line += f"\n  Message  : {last_msg}"
 
                 if show_evidence and isinstance(val, dict):
                     evidence = val.get("evidence") or {}
                     if evidence.get("evaluated"):
                         output_line += f"\n  Evaluated: {evidence['evaluated']}"
                     if evidence.get("note"):
-                        output_line += f"\n  Evidence: {evidence['note']}"
+                        output_line += f"\n  Evidence : {evidence['note']}"
                     total = evidence.get("total_lines", 0)
                     ev_lines = evidence.get("lines") or []
                     if total:
-                        output_line += f"\n  Evidence: {total} log line(s) used" + (f", first and last {len(ev_lines) // 2} shown" if total > len(ev_lines) else "")
+                        output_line += f"\n  Evidence : {total} log line(s) used" + (f", first and last {len(ev_lines) // 2} shown" if total > len(ev_lines) else "")
                     for idx, ev in enumerate(ev_lines):
                         if total > len(ev_lines) and idx == len(ev_lines) // 2:
                             output_line += f"\n    ... {total - len(ev_lines)} line(s) not shown ..."
                         where = f"{ev.get('file')}:{ev.get('line_no')}" if ev.get("file") else "unknown file"
                         output_line += f"\n    {where} | {ev.get('line', '')}"
                     if not evidence and not val.get("disabled"):
-                        output_line += "\n  Evidence: not recorded (check last evaluated by a version before v3.27.0)"
+                        output_line += "\n  Evidence : not recorded (check last evaluated by a version before v3.27.0)"
 
-                print(f"{color_prefix}{output_line}{COLOR_RESET}")
+                print(f"{color_prefix}{header_line}{COLOR_RESET}{output_line}")
 
         except Exception as e:
             print(f"[{host_name}] Error parsing state file {fname}: {e}")
 
     if not found_entries:
-        if alerts_only:
+        if name_patterns:
+            print(f"No check matches {', '.join(name_inputs)}" + (" with an active ALARM." if alerts_only else ".")
+                  + " Use -Status -Local to list the check names.")
+        elif alerts_only:
             print(f"{COLOR_GREEN}No active ALARM statuses found.{COLOR_RESET}")
         elif local_only:
             print(f"No state records found for current host [{current_hostname}].")
@@ -1455,23 +1507,39 @@ def set_check_evidence(check_names, items=None, note=None):
     for name in ([check_names] if isinstance(check_names, str) else check_names):
         _check_evidence[name] = evidence
 
+_check_debug_lines = {}
+DEBUG_BLOCK_WIDTH = 100
+
+def _queue_debug_lines(label, block, check_names):
+    """Writes evidence lines to the script log and keeps them for the check's -Debug block."""
+    for text in block:
+        write_log(f"{label}: {text.strip()}", level="EVIDENCE", console=not check_names)
+    if check_names:
+        for name in ([check_names] if isinstance(check_names, str) else check_names):
+            _check_debug_lines.setdefault(name, []).extend(block)
+
 def debug_log_lines(label, items, empty_text="no log line used", max_lines=EVIDENCE_MAX_LINES, check_names=None):
-    """Stores the log lines a check used for its state entry and, with -Debug, prints file, line number and text."""
+    """
+    Stores the log lines a check used for its state entry. With -Debug the file, line number
+    and text are printed in the check's block (see print_check_block).
+    """
     if check_names:
         set_check_evidence(check_names, items, None if items else empty_text)
     if not IS_DEBUG_MODE:
         return
+    block = []
     if not items:
-        write_log(f"{label}: {empty_text}", level="EVIDENCE")
-        return
-    if len(items) > 1:
-        write_log(f"{label}: {len(items)} log line(s) used", level="EVIDENCE")
-    for item in _shown_evidence(items, max_lines):
-        if item is None:
-            write_log(f"{label}:   ... {len(items) - 2 * (max_lines // 2)} line(s) not shown ...", level="EVIDENCE")
-            continue
-        dt, line = item
-        write_log(f"{label}: {describe_log_line(dt, line)} | {line.strip()}", level="EVIDENCE")
+        block.append(f"Evidence : {empty_text}")
+    else:
+        block.append(f"Evidence : {len(items)} log line(s) used"
+                     + (f", first and last {max_lines // 2} shown" if len(items) > max_lines else ""))
+        for item in _shown_evidence(items, max_lines):
+            if item is None:
+                block.append(f"  ... {len(items) - 2 * (max_lines // 2)} line(s) not shown ...")
+                continue
+            dt, line = item
+            block.append(f"  {describe_log_line(dt, line)} | {line.strip()}")
+    _queue_debug_lines(label, block, check_names)
 
 def debug_log_line(label, dt, line, empty_text="no log line used", check_names=None):
     debug_log_lines(label, [(dt, line)] if line is not None else [], empty_text, check_names=check_names)
@@ -1480,7 +1548,33 @@ def debug_check_note(label, text, check_names):
     """Evidence that is not a log line (e.g. a file modification time)."""
     set_check_evidence(check_names, [], text)
     if IS_DEBUG_MODE:
-        write_log(f"{label}: {text}", level="EVIDENCE")
+        _queue_debug_lines(label, [f"Evidence : {text}"], check_names)
+
+def print_check_block(check_name, status_word, message):
+    """With -Debug: prints one readable block per evaluated check (header, setting, message, evidence)."""
+    if not IS_DEBUG_MODE:
+        _check_debug_lines.pop(check_name, None)
+        return
+    colors = {"ALARM": "\033[91m", "OK": "\033[92m", "DISABLED": "\033[93m"}
+    color = colors.get(status_word, "\033[96m")
+    print("=" * DEBUG_BLOCK_WIDTH)
+    print(f"{color} CHECK  {check_name}  ->  {status_word}\033[0m")
+    print(f" Setting  : {setting_for_check_name(check_name)}")
+    if message:
+        print(f" Message  : {message}")
+    lines = _check_debug_lines.pop(check_name, [])
+    for line in lines:
+        print(f" {line}")
+    if not lines and status_word in ("OK", "ALARM"):
+        print(" Evidence : (no log file used by this check, see the message)")
+
+def flush_check_blocks():
+    """With -Debug: prints blocks for checks that collected evidence but were not evaluated, and a closing line."""
+    if not IS_DEBUG_MODE:
+        return
+    for name in list(_check_debug_lines.keys()):
+        print_check_block(name, "NOT EVALUATED", "evidence was collected, but the check was skipped (see the log lines above)")
+    print("=" * DEBUG_BLOCK_WIDTH)
 
 def get_log_entry_age_minutes(dt):
     """Returns the age in minutes of a log timestamp (datetime) relative to now."""
@@ -1742,7 +1836,8 @@ def handle_alert_state(monitor_key, event_id, is_alarm, alarm_message, clear_mes
 
     active_msg = alarm_message if is_alarm else clear_message
     if IS_DEBUG_MODE:
-        write_log(f"RESULT {monitor_key}: {'ALARM' if is_alarm else 'OK'} - {active_msg}", level="EVIDENCE")
+        write_log(f"RESULT {monitor_key}: {'ALARM' if is_alarm else 'OK'} - {active_msg}", level="EVIDENCE", console=False)
+        print_check_block(monitor_key, "ALARM" if is_alarm else "OK", active_msg)
 
     existing_entry["isAlarm"] = is_alarm
     existing_entry["stateKey"] = state_key
@@ -1768,7 +1863,7 @@ def handle_alert_state(monitor_key, event_id, is_alarm, alarm_message, clear_mes
             write_log(f"ALERT GENERATED: [{event_id}] (StateKey: {state_key}) {alarm_message}", level="ALARM")
             send_syslog_cef_tcp(alarm_message, "ALERT", configured_severity, state_key, event_id)
         else:
-            write_log(f"Continued ALERT for {monitor_key} (StateKey: {state_key}, Unchanged status).", level="DEBUG")
+            write_log(f"Continued ALERT for {monitor_key} (StateKey: {state_key}, Unchanged status).", level="DEBUG", console=False)
     else:
         if is_first_run or was_in_alarm:
             clear_line = f"{log_timestamp} CLEAR|{state_key}|{event_id}|{clear_message}"
@@ -1778,7 +1873,7 @@ def handle_alert_state(monitor_key, event_id, is_alarm, alarm_message, clear_mes
             write_log(f"CLEAR GENERATED: [{event_id}] (StateKey: {state_key}) {clear_message}", level="CLEAR")
             send_syslog_cef_tcp(clear_message, "CLEAR", "CLEAR", state_key, event_id)
         else:
-            write_log(f"Unchanged OK status for {monitor_key}.", level="DEBUG")
+            write_log(f"Unchanged OK status for {monitor_key}.", level="DEBUG", console=False)
 
 def handle_check_disabled(monitor_key, event_id, label):
     """
@@ -1825,6 +1920,7 @@ def handle_check_disabled(monitor_key, event_id, label):
         f.write(f"{log_timestamp} CLEAR|{state_key}|{event_id}|{clear_msg}\n")
     fix_owner(alert_log_path)
 
+    print_check_block(monitor_key, "DISABLED", clear_msg)
     write_log(f"CLEAR GENERATED (Check disabled): [{event_id}] (StateKey: {state_key}) {clear_msg}", level="CLEAR")
     send_syslog_cef_tcp(clear_msg, "CLEAR", "CLEAR", state_key, event_id)
 
@@ -2327,7 +2423,8 @@ def main():
         sys.exit(1)
 
     if args.status:
-        show_status(alerts_only=args.alert, local_only=args.local, show_message=args.message, show_evidence=args.debug)
+        show_status(alerts_only=args.alert, local_only=args.local, show_message=args.message, show_evidence=args.debug,
+                    name_filters=args.check_name)
         sys.exit(0)
 
     load_config()
@@ -3896,6 +3993,8 @@ def main():
                 )
                 if is_dest_alarm:
                     overall_has_errors = True
+
+        flush_check_blocks()
 
         if RUN_ONLY_CHECK_PAIRS and _evaluated_check_count == 0:
             write_log("--run-only-check: no check was evaluated. Check the name with -Status -Local or -CheckConfig, "

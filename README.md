@@ -64,7 +64,7 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `-Check` | Run all enabled checks |
 | `-UpdateConfig` | Scan the connector directory and create or update `logmonitor.properties`. Existing values are kept |
 | `-CheckConfig [-Global] [-NonDefault]` | Compare the configuration with the default values |
-| `-Status [-Alert] [-Local] [-Message]` | Show the current status: this host from the local state file, other hosts from the shared directory (hosts running with `--copy-to-shared`) |
+| `-Status [-Alert] [-Local] [-Message] [-Debug] [--check-name <name>]` | Show the current status: this host from the local state file, other hosts from the shared directory (hosts running with `--copy-to-shared`) |
 | `-SendTest` | Send a manual test alarm (cleared on the next `-Check`) |
 | `-ResetMonitoring` | Delete state and alert files |
 | `-ResetConfig` | Delete the configuration and run `-UpdateConfig` |
@@ -162,6 +162,27 @@ Host: [host1] | Check: [connector1.pattern] | Status: [ALARM] | Setting: connect
     /opt/arcsight/connectors/connector1/current/logs/agent.log.1:21 | [2026-12-07 09:55:29,3][ERROR][...] Connection refused to receiver
     /opt/arcsight/connectors/connector1/current/logs/agent.log:10 | [2026-12-07 09:59:29,3][ERROR][...] Connection refused to receiver
     ...
+```
+
+Show a single check, or a group of checks, with `--check-name`. It accepts an exact name, a parent such as a connector name, wildcards, a setting key or an old name:
+
+```bash
+python3 logmonitor.py -Status -Local --check-name connector1.eps -Message -Debug
+python3 logmonitor.py -Status -Local --check-name connector1 -Message      # all checks of connector1
+python3 logmonitor.py -Status --check-name "*.eps" -Alert                  # EPS alarms on all hosts
+python3 logmonitor.py -Status -Local --check-name DiskCheckEnabled         # DiskCheck.root, DiskCheck.opt
+```
+
+With `-Message` or `-Debug` the checks are separated by a line. `-Check -Debug` prints one block per check, with the check name and status, the setting, the message and the evidence:
+
+```text
+====================================================================================================
+ CHECK  connector1.memory  ->  OK
+ Setting  : connector1.memory.enabled
+ Message  : connector1 Memory OK. Free Memory: 70.0% (Used: 300 Mb / 1000 Mb). ...
+ Evidence : 1 log line(s) used
+   /opt/arcsight/connectors/connector1/current/logs/agent.log:24 | [2026-12-07 10:30:09,2][INFO ][...] Memory Usage: 300 Mb out of 1000 Mb
+====================================================================================================
 ```
 
 At most 10 lines are stored per check (the first and last five). Checks that do not read a log file, such as the disk check, show only the evaluation time; their values are in the message.
