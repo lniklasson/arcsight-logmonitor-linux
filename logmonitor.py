@@ -22,10 +22,15 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.28.0
+VERSION     : 3.28.1
 DATE        : 2026-12-07
 
 CHANGELOG   :
+  v3.28.1 (2026-12-07)
+    - Fix: -Status showed "No state records found for current host" when the script ran
+      without --copy-to-shared (since v3.24.0 only the shared copies were read). -Status
+      now always reads this host from the local state file (StateFilePath), which is up
+      to date after every run, and other hosts from SharedLogMonitorPath.
   v3.28.0 (2026-12-07)
     - New option --version (-Version): shows the script version and date. The version is
       read from this header, so it only has to be updated in one place. The -h banner
@@ -634,11 +639,12 @@ PARAMETERS:
       logmonitor_<hostname>.properties, update_<hostname>.flag) and executes -UpdateConfig.
 
   -Status / --status
-      Reads state files in SharedLogMonitorPath and prints a health overview.
+      Prints a health overview. This host is read from the local state file
+      (StateFilePath); other hosts from SharedLogMonitorPath.
       Each check is listed with its name and the setting that enables it, e.g.
       Check: [myconn.eps] | Setting: myconn.eps.enabled. The name can be used
       with --run-only / --run-only-check to run exactly that check.
-      Hosts must run -Check with --copy-to-shared to appear here.
+      Other hosts must run -Check with --copy-to-shared to appear here.
 
   -Alert / --alert
       Optional filter used with -Status. Restricts output to show ALARM statuses only.
@@ -1189,14 +1195,31 @@ def show_status(alerts_only=False, local_only=False, show_message=False, show_ev
     COLOR_GREEN = "\033[92m"
     COLOR_YELLOW = "\033[93m"
 
-    if not os.path.exists(shared_dir_path):
-        print(f"Shared status directory '{shared_dir_path}' does not exist.")
-        return
+    # This host: always the local state file (up to date after every run, with or without
+    # --copy-to-shared). Other hosts: their copies in the shared directory (only written by
+    # hosts that run with --copy-to-shared).
+    state_file_path = get_cfg_val("StateFilePath", "/opt/alertlogs/scripts/logmonitor/monitor_state.json")
+    sources = []  # (host name, file path)
+    if os.path.exists(state_file_path):
+        sources.append((current_hostname, state_file_path))
 
-    files = [f for f in os.listdir(shared_dir_path) if f.startswith("monitor_state_") and f.endswith(".json")]
+    shared_exists = os.path.isdir(shared_dir_path)
+    if not local_only and shared_exists:
+        for shared_file in sorted(os.listdir(shared_dir_path)):
+            if not (shared_file.startswith("monitor_state_") and shared_file.endswith(".json")):
+                continue
+            shared_host = shared_file[len("monitor_state_"):-len(".json")]
+            if shared_host.lower() == current_hostname.lower() and sources:
+                continue  # the local state file is newer than this host's shared copy
+            sources.append((shared_host, os.path.join(shared_dir_path, shared_file)))
 
-    if not files:
-        print(f"No host state files found in '{shared_dir_path}'.")
+    if not sources:
+        if local_only:
+            print(f"No state file found for current host [{current_hostname}] ({state_file_path}). Run -Check first.")
+        elif not shared_exists:
+            print(f"No local state file ({state_file_path}) and shared status directory '{shared_dir_path}' does not exist.")
+        else:
+            print(f"No state files found ({state_file_path} or '{shared_dir_path}').")
         return
 
     scope_str = f"LOCAL HOST [{current_hostname}]" if local_only else "ALL HOSTS"
@@ -1204,18 +1227,16 @@ def show_status(alerts_only=False, local_only=False, show_message=False, show_ev
 
     print("=" * 80)
     print(f" ArcSight Monitor Status Overview - {scope_str}{filter_str}")
-    print(f" Directory: {shared_dir_path}")
+    print(f" Local state: {state_file_path}")
+    if not local_only:
+        print(f" Directory: {shared_dir_path}" + ("" if shared_exists else " (does not exist)"))
+        print(" Other hosts are shown only if they run with --copy-to-shared.")
     print("=" * 80)
 
     found_entries = False
 
-    for fname in sorted(files):
-        host_name = fname[14:-5] if fname.startswith("monitor_state_") and fname.endswith(".json") else fname
-
-        if local_only and host_name.lower() != current_hostname.lower():
-            continue
-
-        fpath = os.path.join(shared_dir_path, fname)
+    for host_name, fpath in sources:
+        fname = os.path.basename(fpath)
 
         try:
             with open(fpath, "r", encoding="utf-8") as f:
