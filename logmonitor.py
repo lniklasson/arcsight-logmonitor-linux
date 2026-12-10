@@ -22,10 +22,23 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.29.0
-DATE        : 2026-12-07
+VERSION     : 3.30.0
+DATE        : 2026-12-10
 
 CHANGELOG   :
+  v3.30.0 (2026-12-10)
+    - New check Function 21: Ping. Pings every host in PingHosts (logmonitor.properties,
+      'address' or 'label=address', comma separated) in parallel and raises an ALARM per
+      host (check name PingCheck.<label>, Event ID ARC046) when the packet loss reaches
+      PingAlarmPacketLossPercent (default 100 = no reply) or the average round trip time
+      exceeds PingMaxAvgRttMs (default 0 = off). Runs with every -Check; new option
+      --ping (-Ping) runs only the ping check. Hosts removed from PingHosts get a
+      one-time 'check disabled' CLEAR. New settings: PingCheckEnabled, PingHosts,
+      PingCount, PingTimeoutSeconds, PingAlarmPacketLossPercent, PingMaxAvgRttMs,
+      AlertEventID_Func21, AlertSeverity_Func21.
+    - New option -SendTestClear (--SendTestClear, --send-test-clear): sends the CLEAR for
+      the active test alarm right away, with the same StateKey. Does nothing if no test
+      alarm is active.
   v3.29.0 (2026-12-07)
     - -Check -Debug prints one block per check, separated by a line: check name and
       status (colored), setting, message and evidence (log file, line number, log lines).
@@ -255,6 +268,7 @@ CHECK_DEFINITIONS = [
     ("agentstats_threads", "20", "  AgentStats: threads (ET/HT)", "<connector>.agentstats.threads.enabled"),
     ("agentstats_sent", "20", "  AgentStats: sent events (S) not changing", "<connector>.agentstats.sent.enabled"),
     ("agentstats_throughput", "20", "  AgentStats: throughput (T) is 0", "<connector>.agentstats.throughput.enabled"),
+    ("ping", "21", "Ping the hosts listed in PingHosts", "PingCheckEnabled, PingHosts"),
 ]
 CHECK_IDS = [c[0] for c in CHECK_DEFINITIONS]
 CHECK_GROUPS = {"agentstats": [c for c in CHECK_IDS if c.startswith("agentstats_")]}
@@ -298,6 +312,8 @@ GLOBAL_SETTING_CHECKS = {
     "ManagerLicenseCheckEnabled": ["license"],
     "TlsCertCheckEnabled": ["tls"], "TlsCertDaysThreshold": ["tls"],
     "ManagerHeapCheckEnabled": ["heap"], "ManagerMinHeapFreePercentThreshold": ["heap"],
+    "PingCheckEnabled": ["ping"], "PingHosts": ["ping"], "PingCount": ["ping"], "PingTimeoutSeconds": ["ping"],
+    "PingAlarmPacketLossPercent": ["ping"], "PingMaxAvgRttMs": ["ping"],
     "ConnectorMemoryCheckEnabled": ["memory"], "ConnectorMinMemoryFreePercentThreshold": ["memory"],
     "ConnectorRawEventCheckEnabled": ["raw_events"], "RawEventLookbackMinutes": ["raw_events"],
     "ConnectorDropCountCheckEnabled": ["drop_count"], "ConnectorSlcRateCheckEnabled": ["slc_rate"],
@@ -313,6 +329,7 @@ CHECK_GLOBAL_ENABLE_KEY = {
     "memory": "ConnectorMemoryCheckEnabled", "raw_events": "ConnectorRawEventCheckEnabled",
     "drop_count": "ConnectorDropCountCheckEnabled", "slc_rate": "ConnectorSlcRateCheckEnabled",
     "status": "ConnectorStatusCheckEnabled", "agentstats": "AgentStatsCheckEnabled",
+    "ping": "PingCheckEnabled",
 }
 
 def resolve_run_only_check(values, connector_names):
@@ -405,7 +422,7 @@ GLOBAL_CHECK_NAMES = {
     "CpuCheck": ("cpu", False), "UserCheck": (None, True), "ManagerCheck": ("manager", False),
     "ArcMCCheck": ("arcmc", False), "LoggerCheck": ("logger", False),
     "ManagerLicenseCheck": ("license", False), "TlsCertCheck": ("tls", True),
-    "ManagerHeapCheck": ("heap", False),
+    "ManagerHeapCheck": ("heap", False), "PingCheck": ("ping", True),
 }
 _OLD_GLOBAL_NAMES = {
     "system_test_alarm": "TestAlarm", "system_ram": "RamCheck", "system_cpu": "CpuCheck",
@@ -484,6 +501,8 @@ def log_run_only_check_selection(connector_names):
         scope = (f"connector '{connector}'" if is_connector_scope else f"'{connector}' only") if connector else ("all connectors" if any(c in CONNECTOR_CHECK_IDS or c in CHECK_PARENT for c in check_ids) else "this host")
         write_log(f"Check selection: --run-only-check {key} -> {', '.join(check_ids)} ({scope}). All other checks are skipped and keep their state.")
         for check_id in check_ids:
+            if connector and check_id == "ping" and connector not in [label for label, _ in get_ping_targets()]:
+                write_log(f"--run-only-check: '{connector}' is not listed in PingHosts, so nothing will be evaluated.", level="WARN")
             if connector and check_id in ("password", "account"):
                 monitored = [u.strip() for u in get_cfg_val("MonitoredUsers", "").split(",") if u.strip()]
                 if connector not in monitored:
@@ -623,6 +642,15 @@ PARAMETERS:
   -SendTest / --send-test
       Triggers a manual Test Alarm immediately without executing other checks.
       Automatically clears the test alarm on the subsequent check or execution.
+
+  -SendTestClear / --SendTestClear / --send-test-clear
+      Sends the CLEAR for the active test alarm (from -SendTest, or the daily scheduled
+      one) right away, with the same StateKey. Does nothing if no test alarm is active.
+
+  --ping   (alias -Ping)
+      Runs only the ping check: pings every host in PingHosts (logmonitor.properties)
+      and raises an ALARM per host that does not answer (check name PingCheck.<label>).
+      The ping check also runs as part of every -Check. Implies -Check.
 
   -UpdateConfig / --update-config
       Scan connectors directory and update logmonitor.properties.
@@ -806,12 +834,18 @@ EXAMPLES:
     python3 logmonitor.py --run-only 16,17 -Debug               # check types by function number
     python3 logmonitor.py -Check --exclude-check tls,cpu        # everything except TLS and CPU
 
+  Ping (PingHosts=10.0.0.1,gw=10.0.0.254 in logmonitor.properties)
+    python3 logmonitor.py --ping -Debug                         # ping all hosts in PingHosts
+    python3 logmonitor.py --run-only-check PingCheck.gw -Debug  # ping one host
+    python3 logmonitor.py -Status -Local --check-name "PingCheck.*" -Message
+
   Root and a service user (same check list on both sides)
     python3 logmonitor.py --run-only manager,license,heap                  # as root
     python3 logmonitor.py -Check --exclude-check manager,license,heap      # as service user
 
   Test alarm and reset
     python3 logmonitor.py -SendTest -Debug                      # manual test alarm
+    python3 logmonitor.py -SendTestClear -Debug                 # ...and clear it again right away
     python3 logmonitor.py -ResetMonitoring -Debug               # delete state and alert files
     python3 logmonitor.py -ResetMonitoring -Check               # ...and start monitoring again
 ======================================================================
@@ -827,6 +861,8 @@ def parse_arguments():
     parser.add_argument("-Version", "--version", dest="show_version", action="store_true", help="Show the script version.")
     parser.add_argument("-Check", "--check", action="store_true", help="Run monitoring checks against threshold settings in logmonitor.properties.")
     parser.add_argument("-SendTest", "--send-test", action="store_true", help="Trigger a manual Test Alarm immediately.")
+    parser.add_argument("-SendTestClear", "--SendTestClear", "--send-test-clear", dest="send_test_clear", action="store_true", help="Clear the active test alarm (from -SendTest), if there is one.")
+    parser.add_argument("-Ping", "--ping", dest="ping_only", action="store_true", help="Run only the ping check (PingHosts). Implies -Check.")
     parser.add_argument("-UpdateConfig", "--update-config", action="store_true", help="Scan connectors under connector path and update logmonitor.properties.")
     parser.add_argument("-CheckConfig", "--check-config", action="store_true", help="Compare current logmonitor.properties against default configuration values.")
     parser.add_argument("-Global", "--global", dest="global_config", action="store_true", help="Optional with -CheckConfig. Compares files under /shared/media/arcsight/alertlogs/scripts.")
@@ -849,8 +885,12 @@ def parse_arguments():
 
     args, unknown = parser.parse_known_args()
 
+    # --ping = --run-only ping
+    if args.ping_only:
+        args.run_only.append("ping")
+
     # --run-only / --exclude-check imply -Check when no other action is given
-    if (args.run_only or args.exclude_check or args.run_only_check) and not (args.check or args.send_test or args.update_config or args.status
+    if (args.run_only or args.exclude_check or args.run_only_check) and not (args.check or args.send_test or args.send_test_clear or args.update_config or args.status
                                                       or args.reset_monitoring or args.reset_config or args.check_config):
         args.check = True
 
@@ -859,7 +899,7 @@ def parse_arguments():
         print(f"logmonitor.py version {version}" + (f" ({date})" if date else ""))
         sys.exit(0)
 
-    if args.help or len(sys.argv) == 1 or (not args.check and not args.show_checks and not args.send_test and not args.update_config and not args.status and not args.reset_monitoring and not args.reset_config and not args.check_config):
+    if args.help or len(sys.argv) == 1 or (not args.check and not args.show_checks and not args.send_test and not args.send_test_clear and not args.update_config and not args.status and not args.reset_monitoring and not args.reset_config and not args.check_config):
         print_help_menu()
         sys.exit(0)
 
@@ -1627,6 +1667,7 @@ def build_default_config_map(target_paths, connector_path_arg):
         "AlertEventID_AgentStats_Threads": "ARC043",
         "AlertEventID_AgentStats_Sent": "ARC044",
         "AlertEventID_AgentStats_Throughput": "ARC045",
+        "AlertEventID_Func21": "ARC046",
         "AlertSeverity_Func1": "WARN",
         "AlertSeverity_Func2": "WARN",
         "AlertSeverity_Func3": "WARN",
@@ -1652,6 +1693,7 @@ def build_default_config_map(target_paths, connector_path_arg):
         "AlertSeverity_AgentStats_Threads": "WARN",
         "AlertSeverity_AgentStats_Sent": "WARN",
         "AlertSeverity_AgentStats_Throughput": "WARN",
+        "AlertSeverity_Func21": "WARN",
         "TestAlarmEnabled": "true",
         "TestAlarmTime": "06:00",
         "AgentStatsCheckEnabled": "true",
@@ -1693,7 +1735,13 @@ def build_default_config_map(target_paths, connector_path_arg):
         "ConnectorSlcRateCheckEnabled": "true",
         "ConnectorStatusCheckEnabled": "true",
         "MaxLogEntryAgeMinutes": "17",
-        "RawEventLookbackMinutes": "15"
+        "RawEventLookbackMinutes": "15",
+        "PingCheckEnabled": "true",
+        "PingHosts": "",
+        "PingCount": "3",
+        "PingTimeoutSeconds": "2",
+        "PingAlarmPacketLossPercent": "100",
+        "PingMaxAvgRttMs": "0"
     }
     return defaults
 
@@ -1765,7 +1813,8 @@ def send_syslog_cef_tcp(message, status_type, configured_sev_str, active_state_k
             "ARC042": "System/AgentStatsCache",
             "ARC043": "System/AgentStatsThreads",
             "ARC044": "System/AgentStatsSent",
-            "ARC045": "System/AgentStatsThroughput"
+            "ARC045": "System/AgentStatsThroughput",
+            "ARC046": "System/Ping"
         }
         cef_category = cat_map.get(event_id, "System/Monitor")
         cef_name = f"{cef_category} {status_type}"
@@ -2335,6 +2384,66 @@ def get_tls_cert_expiration(port):
     except Exception as e:
         return None, None, f"Error retrieving TLS cert from localhost:{port} - {e}"
 
+def get_ping_targets():
+    """
+    Parses PingHosts: comma separated hosts, each 'address' or 'label=address', e.g.
+    PingHosts=10.0.0.1,gw=10.0.0.254,logger01.example.local
+    Returns a list of (label, address). The check name is PingCheck.<label>.
+    """
+    targets = []
+    seen = set()
+    for item in get_cfg_val("PingHosts", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            label, address = [part.strip() for part in item.split("=", 1)]
+        else:
+            label = address = item
+        if label and address and label not in seen:
+            seen.add(label)
+            targets.append((label, address))
+    return targets
+
+def ping_host(address, count, timeout_seconds):
+    """
+    Pings address with the system ping command (iputils on RHEL).
+    Returns a dict with transmitted, received, loss_pct, avg_rtt_ms, summary, command and error.
+    """
+    command = ["ping", "-c", str(count), "-W", str(timeout_seconds), "-i", "0.2", "-q", address]
+    result = {"command": " ".join(command), "transmitted": 0, "received": 0, "loss_pct": 100.0,
+              "avg_rtt_ms": None, "summary": "", "error": None}
+    try:
+        res = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                             timeout=count * (timeout_seconds + 1) + 10)
+    except FileNotFoundError:
+        result["error"] = "ping command not found"
+        return result
+    except subprocess.TimeoutExpired:
+        result["error"] = "ping did not finish in time"
+        return result
+    except Exception as e:
+        result["error"] = f"ping failed: {e}"
+        return result
+
+    output = (res.stdout or "") + "\n" + (res.stderr or "")
+    m_stats = re.search(r"(\d+) packets transmitted, (\d+) (?:packets )?received[^\n]*", output)
+    if not m_stats:
+        lines = [l.strip() for l in output.splitlines() if l.strip()]
+        result["error"] = lines[-1] if lines else f"ping exit code {res.returncode}"
+        return result
+
+    transmitted, received = int(m_stats.group(1)), int(m_stats.group(2))
+    result["transmitted"], result["received"] = transmitted, received
+    result["loss_pct"] = round(100.0 * (transmitted - received) / transmitted, 1) if transmitted else 100.0
+    summary = [m_stats.group(0).strip()]
+    m_rtt = re.search(r"(?:rtt|round-trip) min/avg/max(?:/mdev)? = ([\d.]+)/([\d.]+)/([\d.]+)[^\n]*", output)
+    if m_rtt:
+        result["avg_rtt_ms"] = float(m_rtt.group(2))
+        summary.append(m_rtt.group(0).strip())
+    result["summary"] = "; ".join(summary)
+    return result
+
 def get_ram_usage_percent():
     try:
         mem = {}
@@ -2430,7 +2539,7 @@ def main():
     load_config()
 
     # Serialize runs that read/write state or config (e.g. root --run-only and a service user's -Check)
-    if args.check or args.send_test or args.update_config or args.reset_monitoring or args.reset_config:
+    if args.check or args.send_test or args.send_test_clear or args.update_config or args.reset_monitoring or args.reset_config:
         if not acquire_run_lock():
             sys.exit(3)
 
@@ -2690,7 +2799,40 @@ def main():
             configured_severity=test_sev
         )
         save_state()
-        write_log("Manual test alarm successfully sent. It will clear on the next execution of -Check.")
+        write_log("Manual test alarm successfully sent. It will clear on the next execution of -Check or with -SendTestClear.")
+        sys.exit(0)
+
+    if args.send_test_clear:
+        if not os.path.exists(CONFIG_FILE):
+            print(f"Could not find {CONFIG_FILE}. Please run script with -UpdateConfig first.", file=sys.stderr)
+            sys.exit(1)
+
+        load_state()
+        write_log("Executing -SendTestClear: Clearing the active test alarm...")
+        mon_key = "TestAlarm"
+        prev_entry = previous_state.get(mon_key)
+        if not (isinstance(prev_entry, dict) and prev_entry.get("isAlarm")):
+            msg = "No active test alarm to clear (TestAlarm is not in ALARM state). Nothing was sent."
+            write_log(msg)
+            print(msg)
+            sys.exit(0)
+
+        was_manual = bool(prev_entry.get("manualTrigger"))
+        now_ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        kind = "Manual" if was_manual else "Scheduled"
+        clear_msg = f"{kind} test alarm cleared via -SendTestClear at {now_ts_str}."
+        handle_alert_state(
+            monitor_key=mon_key,
+            event_id=get_cfg_val("AlertEventID_TestAlarm", "ARC040"),
+            is_alarm=False,
+            alarm_message=prev_entry.get("lastMessage", ""),
+            clear_message=clear_msg,
+            configured_severity=get_cfg_val("AlertSeverity_TestAlarm", "WARN")
+        )
+        current_state[mon_key]["manualTrigger"] = False
+        save_state()
+        write_log(f"Test alarm cleared (StateKey: {current_state[mon_key].get('stateKey')}).")
+        print(f"{clear_msg} StateKey: {current_state[mon_key].get('stateKey')}")
         sys.exit(0)
 
     if not target_paths and not args.update_config and not is_manager_installed() and not is_arcmc_installed() and not is_logger_installed():
@@ -2783,6 +2925,7 @@ def main():
             f"AlertEventID_AgentStats_Threads={process_cfg_setting('AlertEventID_AgentStats_Threads', 'ARC043')}",
             f"AlertEventID_AgentStats_Sent={process_cfg_setting('AlertEventID_AgentStats_Sent', 'ARC044')}",
             f"AlertEventID_AgentStats_Throughput={process_cfg_setting('AlertEventID_AgentStats_Throughput', 'ARC045')}",
+            f"AlertEventID_Func21={process_cfg_setting('AlertEventID_Func21', 'ARC046')}",
             "",
             "# ArcSight Alert Severity per Function (WARN or CRIT)",
             f"AlertSeverity_Func1={process_cfg_setting('AlertSeverity_Func1', 'WARN')}",
@@ -2810,6 +2953,7 @@ def main():
             f"AlertSeverity_AgentStats_Threads={process_cfg_setting('AlertSeverity_AgentStats_Threads', 'WARN')}",
             f"AlertSeverity_AgentStats_Sent={process_cfg_setting('AlertSeverity_AgentStats_Sent', 'WARN')}",
             f"AlertSeverity_AgentStats_Throughput={process_cfg_setting('AlertSeverity_AgentStats_Throughput', 'WARN')}",
+            f"AlertSeverity_Func21={process_cfg_setting('AlertSeverity_Func21', 'WARN')}",
             "",
             "# Test Alarm Configuration",
             f"TestAlarmEnabled={process_cfg_setting('TestAlarmEnabled', 'true')}",
@@ -2901,6 +3045,19 @@ def main():
             "# Function 16: Raw event flow is evaluated over the log lines of the last N minutes.",
             "# Alarm if the raw event counter has not increased at all within the window.",
             f"RawEventLookbackMinutes={process_cfg_setting('RawEventLookbackMinutes', '15')}",
+            "",
+            "# Function 21 Configuration: Ping Check",
+            "# PingHosts: comma separated hosts to ping, 'address' or 'label=address',",
+            "#            e.g. PingHosts=10.0.0.1,gw=10.0.0.254,logger01.example.local",
+            "#            Each host is a separate check named PingCheck.<label>.",
+            "# PingAlarmPacketLossPercent: alarm when packet loss is at least this (100 = no reply at all)",
+            "# PingMaxAvgRttMs: alarm when the average round trip time is above this (0 = off)",
+            f"PingCheckEnabled={process_cfg_setting('PingCheckEnabled', 'true')}",
+            f"PingHosts={process_cfg_setting('PingHosts', '')}",
+            f"PingCount={process_cfg_setting('PingCount', '3')}",
+            f"PingTimeoutSeconds={process_cfg_setting('PingTimeoutSeconds', '2')}",
+            f"PingAlarmPacketLossPercent={process_cfg_setting('PingAlarmPacketLossPercent', '100')}",
+            f"PingMaxAvgRttMs={process_cfg_setting('PingMaxAvgRttMs', '0')}",
             "",
             "# ======================================================================",
             "# Per-Connector Configuration Overrides",
@@ -3482,18 +3639,27 @@ def main():
             ("ManagerLicenseCheckEnabled", "AlertEventID_Func12", "ARC032", lambda k: k == "ManagerLicenseCheck", lambda k: "ArcSight Manager license"),
             ("TlsCertCheckEnabled", "AlertEventID_Func13", "ARC033", lambda k: k.startswith("TlsCertCheck."), lambda k: f"TLS certificate [{k[len('TlsCertCheck.'):]}]"),
             ("ManagerHeapCheckEnabled", "AlertEventID_Func14", "ARC034", lambda k: k == "ManagerHeapCheck", lambda k: "ArcSight Manager Java heap"),
+            ("PingCheckEnabled", "AlertEventID_Func21", "ARC046", lambda k: k.startswith("PingCheck."), lambda k: f"Ping [{k[len('PingCheck.'):]}]"),
         ]
         disable_rule_check_ids = {
             "AlertEventID_TestAlarm": "testalarm", "AlertEventID_Func4": "disk", "AlertEventID_Func5": "ram",
             "AlertEventID_Func6": "cpu", "AlertEventID_Func7": "password", "AlertEventID_Func8": "account",
             "AlertEventID_Func9": "manager", "AlertEventID_Func10": "arcmc", "AlertEventID_Func11": "logger",
             "AlertEventID_Func12": "license", "AlertEventID_Func13": "tls", "AlertEventID_Func14": "heap",
+            "AlertEventID_Func21": "ping",
         }
         for cfg_key, evid_key, evid_default, key_filter, label_func in global_disable_rules:
             if not check_selected(disable_rule_check_ids[evid_key]):
                 continue
             if not get_cfg_bool(cfg_key, "true"):
                 handle_checks_disabled_by_filter(key_filter, get_cfg_val(evid_key, evid_default), label_func)
+
+        # Hosts removed from PingHosts are treated as disabled checks
+        if check_selected("ping") and get_cfg_bool("PingCheckEnabled", "true"):
+            active_ping_labels = set(label for label, _ in get_ping_targets())
+            handle_checks_disabled_by_filter(
+                lambda k: k.startswith("PingCheck.") and k[len("PingCheck."):] not in active_ping_labels,
+                get_cfg_val("AlertEventID_Func21", "ARC046"), lambda k: f"Ping [{k[len('PingCheck.'):]}] (removed from PingHosts)")
 
         # Users removed from MonitoredUsers are treated as disabled checks as well
         if get_cfg_bool("UserCheckEnabled", "true"):
@@ -3807,6 +3973,54 @@ def main():
             )
             if is_heap_alarm:
                 overall_has_errors = True
+
+        # --- Function 21: Ping Check (hosts from PingHosts) ---
+        if check_selected("ping") and get_cfg_bool("PingCheckEnabled", "true"):
+            ping_targets = [(label, address) for label, address in get_ping_targets() if check_selected("ping", label)]
+            if ping_targets:
+                ping_evid = get_cfg_val("AlertEventID_Func21", "ARC046")
+                ping_sev = get_cfg_val("AlertSeverity_Func21", "WARN")
+                try:
+                    ping_count = max(1, int(get_cfg_val("PingCount", "3")))
+                    ping_timeout = max(1, int(get_cfg_val("PingTimeoutSeconds", "2")))
+                    loss_threshold = float(get_cfg_val("PingAlarmPacketLossPercent", "100"))
+                    max_avg_rtt = float(get_cfg_val("PingMaxAvgRttMs", "0"))
+                except ValueError as e:
+                    write_log(f"Invalid ping setting in logmonitor.properties: {e}. Using defaults.", level="WARN")
+                    ping_count, ping_timeout, loss_threshold, max_avg_rtt = 3, 2, 100.0, 0.0
+
+                write_log(f"--- CHECK (Func 21): Ping {len(ping_targets)} host(s) ---")
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ping_targets))) as pool:
+                    ping_results = list(pool.map(lambda target: ping_host(target[1], ping_count, ping_timeout), ping_targets))
+
+                for (label, address), res in zip(ping_targets, ping_results):
+                    mon_key = f"PingCheck.{label}"
+                    target_str = label if label == address else f"{label} ({address})"
+                    debug_check_note(f"Ping {label}", f"{res['command']} -> {res['error'] or res['summary']}", mon_key)
+
+                    if res["error"]:
+                        is_ping_alarm = True
+                        alarm_msg = f"Ping {target_str} failed! {res['error']}."
+                        clear_msg = f"Ping {target_str} OK."
+                    else:
+                        rtt_str = f", avg {res['avg_rtt_ms']} ms" if res["avg_rtt_ms"] is not None else ""
+                        loss_alarm = res["loss_pct"] >= loss_threshold
+                        rtt_alarm = max_avg_rtt > 0 and res["avg_rtt_ms"] is not None and res["avg_rtt_ms"] > max_avg_rtt
+                        is_ping_alarm = loss_alarm or rtt_alarm
+                        reasons = []
+                        if loss_alarm:
+                            reasons.append(f"{res['loss_pct']:g}% packet loss (alarm at >= {loss_threshold:g}%)")
+                        if rtt_alarm:
+                            reasons.append(f"avg round trip {res['avg_rtt_ms']} ms (alarm above {max_avg_rtt:g} ms)")
+                        alarm_msg = (f"Ping {target_str} failed! {res['received']}/{res['transmitted']} replies"
+                                     f"{rtt_str}: {', '.join(reasons)}.")
+                        clear_msg = (f"Ping {target_str} OK. {res['received']}/{res['transmitted']} replies, "
+                                     f"{res['loss_pct']:g}% packet loss{rtt_str}.")
+
+                    handle_alert_state(mon_key, ping_evid, is_ping_alarm, alarm_msg, clear_msg, ping_sev)
+                    if is_ping_alarm:
+                        overall_has_errors = True
 
         # --- Function 15: SmartConnector Java Memory Check ---
         global_conn_mem_enabled = get_cfg_bool("ConnectorMemoryCheckEnabled", "true")

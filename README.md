@@ -27,6 +27,7 @@ A single-file Python script that monitors ArcSight SmartConnectors, ESM Manager,
 | 18 | SLC event rate | `[logStatus]` lines |
 | 19 | Receiver / destination status | `[logStatus]` lines |
 | 20 | AgentStats: missing status line, cache (C), threads (ET/HT), sent events (S), throughput (T) | `[logStatus]` lines |
+| 21 | Ping of the hosts listed in `PingHosts` (packet loss, optional round trip limit) | `ping` |
 | – | Daily test alarm (and manual test via `-SendTest`) | – |
 
 Log based checks always read `agent.log` and `agent.log.1` together, sorted by each line's own timestamp, so the newest data is used even right after a log rotation. Values older than `MaxLogEntryAgeMinutes` are not evaluated.
@@ -66,6 +67,8 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `-CheckConfig [-Global] [-NonDefault]` | Compare the configuration with the default values |
 | `-Status [-Alert] [-Local] [-Message] [-Debug] [--check-name <name>]` | Show the current status: this host from the local state file, other hosts from the shared directory (hosts running with `--copy-to-shared`) |
 | `-SendTest` | Send a manual test alarm (cleared on the next `-Check`) |
+| `-SendTestClear` | Send the CLEAR for the active test alarm right away (also `--SendTestClear`) |
+| `--ping` | Run only the ping check (implies `-Check`) |
 | `-ResetMonitoring` | Delete state and alert files |
 | `-ResetConfig` | Delete the configuration and run `-UpdateConfig` |
 | `--run-only <check>` | Run only the given check(s). Implies `-Check` |
@@ -187,6 +190,27 @@ With `-Message` or `-Debug` the checks are separated by a line. `-Check -Debug` 
 
 At most 10 lines are stored per check (the first and last five). Checks that do not read a log file, such as the disk check, show only the evaluation time; their values are in the message.
 
+### Ping check
+
+List the hosts to ping in `logmonitor.properties`. Each host becomes its own check, `PingCheck.<label>`, with its own ALARM and CLEAR:
+
+```properties
+PingCheckEnabled=true
+PingHosts=10.0.0.1,gw=10.0.0.254,logger01.example.local
+PingAlarmPacketLossPercent=100
+PingMaxAvgRttMs=200
+```
+
+The hosts are pinged in parallel with the system `ping` command on every `-Check`. To run only the ping check, or a single host:
+
+```bash
+python3 logmonitor.py --ping -Debug
+python3 logmonitor.py --run-only-check PingCheck.gw -Debug
+python3 logmonitor.py -Status -Local --check-name "PingCheck.*" -Message
+```
+
+A host that is removed from `PingHosts` gets a one-time CLEAR saying that the check has been disabled.
+
 ### Running as several users
 
 Some checks may need root (for example the ArcSight init scripts), while you may prefer to run the rest as a service user. Split the checks with the same list on both sides:
@@ -222,7 +246,11 @@ Settings you will usually want to look at:
 | `RawEventLookbackMinutes` | `15` | Window for the raw event flow check |
 | `LockTimeoutSeconds` | `120` | Max wait for another running instance before the run is skipped |
 | `FileOwner` | *(empty)* | Owner of files created when running as root. Empty = owner of the script directory |
-| `AlertEventID_*` / `AlertSeverity_*` | `ARC021`–`ARC045` / `WARN` | Event ID and severity per check |
+| `PingHosts` | *(empty)* | Hosts for the ping check: `address` or `label=address`, comma separated |
+| `PingCount` / `PingTimeoutSeconds` | `3` / `2` | Pings per host and seconds to wait for each reply |
+| `PingAlarmPacketLossPercent` | `100` | Alarm when packet loss reaches this (100 = no reply at all) |
+| `PingMaxAvgRttMs` | `0` | Alarm when the average round trip time is above this (0 = off) |
+| `AlertEventID_*` / `AlertSeverity_*` | `ARC021`–`ARC046` / `WARN` | Event ID and severity per check |
 
 Per connector settings use the connector directory name as prefix, for example:
 

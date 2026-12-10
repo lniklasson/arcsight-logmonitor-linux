@@ -60,6 +60,7 @@ AlertEventID_AgentStats_Cache=ARC042
 AlertEventID_AgentStats_Threads=ARC043
 AlertEventID_AgentStats_Sent=ARC044
 AlertEventID_AgentStats_Throughput=ARC045
+AlertEventID_Func21=ARC046
 
 # ArcSight Alert Severity per Function (WARN or CRIT)
 AlertSeverity_Func1=WARN
@@ -87,6 +88,7 @@ AlertSeverity_AgentStats_Cache=WARN
 AlertSeverity_AgentStats_Threads=WARN
 AlertSeverity_AgentStats_Sent=WARN
 AlertSeverity_AgentStats_Throughput=WARN
+AlertSeverity_Func21=WARN
 
 # Test Alarm Configuration
 TestAlarmEnabled=true
@@ -178,6 +180,19 @@ MaxLogEntryAgeMinutes=17
 # Function 16: Raw event flow is evaluated over the log lines of the last N minutes.
 # Alarm if the raw event counter has not increased at all within the window.
 RawEventLookbackMinutes=15
+
+# Function 21 Configuration: Ping Check
+# PingHosts: comma separated hosts to ping, 'address' or 'label=address',
+#            e.g. PingHosts=10.0.0.1,gw=10.0.0.254,logger01.example.local
+#            Each host is a separate check named PingCheck.<label>.
+# PingAlarmPacketLossPercent: alarm when packet loss is at least this (100 = no reply at all)
+# PingMaxAvgRttMs: alarm when the average round trip time is above this (0 = off)
+PingCheckEnabled=true
+PingHosts=
+PingCount=3
+PingTimeoutSeconds=2
+PingAlarmPacketLossPercent=100
+PingMaxAvgRttMs=0
 
 # ======================================================================
 # Per-Connector Configuration Overrides
