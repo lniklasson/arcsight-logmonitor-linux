@@ -22,10 +22,14 @@ DESCRIPTION : ArcSight SmartConnectors & System Monitoring Script for Linux
 
 AUTHOR      : Lars Niklasson
 LICENSE     : MIT (see LICENSE)
-VERSION     : 3.30.0
+VERSION     : 3.30.1
 DATE        : 2026-12-10
 
 CHANGELOG   :
+  v3.30.1 (2026-12-10)
+    - -ResetMonitoring no longer deletes the alert log (AlertLogPath, arcsightalerts.log).
+      The script never deletes the alert log; -ResetMonitoring only deletes the local and
+      central state files.
   v3.30.0 (2026-12-10)
     - New check Function 21: Ping. Pings every host in PingHosts (logmonitor.properties,
       'address' or 'label=address', comma separated) in parallel and raises an ALARM per
@@ -669,8 +673,9 @@ PARAMETERS:
       Optional flag for -CheckConfig. Filters output to show only non-default settings.
 
   -ResetMonitoring / --reset-monitoring
-      Deletes local and central state and alert files (monitor_state.json,
-      arcsightalerts.log, monitor_state_<hostname>.json). Combined with -Check
+      Deletes the local and central state files (monitor_state.json,
+      monitor_state_<hostname>.json). The alert log (arcsightalerts.log) is never
+      deleted. Combined with -Check
       to immediately run monitoring after reset.
 
   -ResetConfig / --reset-config
@@ -846,7 +851,7 @@ EXAMPLES:
   Test alarm and reset
     python3 logmonitor.py -SendTest -Debug                      # manual test alarm
     python3 logmonitor.py -SendTestClear -Debug                 # ...and clear it again right away
-    python3 logmonitor.py -ResetMonitoring -Debug               # delete state and alert files
+    python3 logmonitor.py -ResetMonitoring -Debug               # delete the state files (alert log is kept)
     python3 logmonitor.py -ResetMonitoring -Check               # ...and start monitoring again
 ======================================================================
 """.replace("@@VERSION@@", version))
@@ -867,7 +872,7 @@ def parse_arguments():
     parser.add_argument("-CheckConfig", "--check-config", action="store_true", help="Compare current logmonitor.properties against default configuration values.")
     parser.add_argument("-Global", "--global", dest="global_config", action="store_true", help="Optional with -CheckConfig. Compares files under /shared/media/arcsight/alertlogs/scripts.")
     parser.add_argument("-NonDefault", "--non-default", action="store_true", help="Optional with -CheckConfig. Filters output to show only non-default settings.")
-    parser.add_argument("-ResetMonitoring", "--reset-monitoring", action="store_true", help="Delete all local and central state and alert log files.")
+    parser.add_argument("-ResetMonitoring", "--reset-monitoring", action="store_true", help="Delete the local and central state files. The alert log is never deleted.")
     parser.add_argument("-ResetConfig", "--reset-config", action="store_true", help="Delete all local and central logmonitor.properties files and run -UpdateConfig.")
     parser.add_argument("-ConnectorPath", "--connector-path", type=str, default="", help="Optional. Specify custom directory or path to scan for connectors.")
     parser.add_argument("-Debug", "--debug", action="store_true", help="Optional. Enable console output (stdout) on screen.")
@@ -2584,10 +2589,9 @@ def main():
         args.update_config = True
 
     if args.reset_monitoring:
-        write_log("Executing -ResetMonitoring: Deleting local and central monitoring state and alert log files...")
+        write_log("Executing -ResetMonitoring: Deleting local and central monitoring state files (the alert log is kept)...")
 
         state_file_path = get_cfg_val("StateFilePath", "/opt/alertlogs/scripts/logmonitor/monitor_state.json")
-        alert_log_path = get_cfg_val("AlertLogPath", "/opt/alertlogs/arcsightalerts.log")
         shared_dir_path = get_cfg_val("SharedLogMonitorPath", DEFAULT_SHARED_PATH)
         sys_hostname = socket.gethostname()
         shared_state_path = os.path.join(shared_dir_path, f"monitor_state_{sys_hostname}.json")
@@ -2599,12 +2603,7 @@ def main():
             except Exception as e:
                 write_log(f"Failed to delete local state file '{state_file_path}': {e}", level="WARN")
 
-        if os.path.exists(alert_log_path):
-            try:
-                os.remove(alert_log_path)
-                write_log(f"Deleted local alert log file: {alert_log_path}")
-            except Exception as e:
-                write_log(f"Failed to delete local alert log file '{alert_log_path}': {e}", level="WARN")
+        # The alert log (AlertLogPath, arcsightalerts.log) is never deleted by the script.
 
         if os.path.exists(shared_state_path):
             try:

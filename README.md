@@ -69,7 +69,7 @@ Exit codes from `-Check`: `0` = no active alarms, `2` = at least one active alar
 | `-SendTest` | Send a manual test alarm (cleared on the next `-Check`) |
 | `-SendTestClear` | Send the CLEAR for the active test alarm right away (also `--SendTestClear`) |
 | `--ping` | Run only the ping check (implies `-Check`) |
-| `-ResetMonitoring` | Delete state and alert files |
+| `-ResetMonitoring` | Delete the state files (the alert log `arcsightalerts.log` is never deleted) |
 | `-ResetConfig` | Delete the configuration and run `-UpdateConfig` |
 | `--run-only <check>` | Run only the given check(s). Implies `-Check` |
 | `--exclude-check <check>` | Skip the given check(s), even if enabled, and run everything else. Implies `-Check` |
